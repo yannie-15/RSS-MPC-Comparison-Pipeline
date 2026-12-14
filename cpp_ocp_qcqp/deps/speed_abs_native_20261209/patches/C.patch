@@ -1,0 +1,11 @@
+--- HMG_T0/ocp_qp/x_ocp_qcqp_ipm.c
++++ HMG_T0_C/ocp_qp/x_ocp_qcqp_ipm.c
+@@ -1355,7 +1355,7 @@
+ 
+ 		GECP(nu[ii]+nx[ii], ng[ii], qcqp->DCt+ii, 0, 0, qp->DCt+ii, 0, 0);
+ 
+-		VECCP(nu[ii]+nx[ii]+2*ns[ii], qcqp->rqz+ii, 0, qp->rqz, 0);
++		VECCP(nu[ii]+nx[ii]+2*ns[ii], qcqp->rqz+ii, 0, qp->rqz+ii, 0);
+ 
+ 		VECCP(2*nb[ii]+2*ng[ii]+2*nq[ii]+2*ns[ii], qcqp->m+ii, 0, qp->m+ii, 0);
+ 

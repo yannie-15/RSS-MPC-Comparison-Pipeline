@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+results/
+cpp_ocp_qcqp/build*/
+cpp_ocp_qcqp/current_release.json
+*.log

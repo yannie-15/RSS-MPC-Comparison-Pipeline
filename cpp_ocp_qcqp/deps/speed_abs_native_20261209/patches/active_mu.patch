@@ -1,0 +1,20 @@
+--- C/x_ocp_qcqp_ipm.c
++++ C_active_mu/x_ocp_qcqp_ipm.c
+@@ -1855,7 +1855,7 @@
+ 
+ 		// compute mu
+ 		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->res->res_m, 0);
+-		mu /= cws->nc;
++		mu *= cws->nc_mask_inv;
+ 		cws->mu = mu;
+ 
+ 		// IPM loop (absolute formulation)
+@@ -1878,7 +1878,7 @@
+ 
+ 			// compute mu
+ 			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->res->res_m, 0);
+-			mu /= cws->nc;
++			mu *= cws->nc_mask_inv;
+ 			cws->mu = mu;
+ 			if(kk+1<stat_max)
+ 				stat[stat_m*(kk+1)+6] = mu;

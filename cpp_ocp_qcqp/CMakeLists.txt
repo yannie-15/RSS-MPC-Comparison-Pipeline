@@ -1,48 +1,78 @@
 cmake_minimum_required(VERSION 3.20)
-
 project(rss_ocp_qcqp LANGUAGES CXX)
-
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-
-option(RSS_BUILD_TESTS "Build the standalone tests" ON)
-
-set(RSS_VENDOR_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/vendor/install" CACHE PATH
-    "Prefix containing the MSVC-built HPIPM and BLASFEO libraries")
-
-find_path(HPIPM_INCLUDE_DIR hpipm_d_ocp_qcqp.h
-    PATHS "${RSS_VENDOR_PREFIX}/include" NO_DEFAULT_PATH REQUIRED)
-find_library(HPIPM_LIBRARY NAMES hpipm
-    PATHS "${RSS_VENDOR_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
-find_library(BLASFEO_LIBRARY NAMES blasfeo
-    PATHS "${RSS_VENDOR_PREFIX}/lib" NO_DEFAULT_PATH REQUIRED)
-
-add_library(rss_ocp_qcqp STATIC
-    src/ocp_builder.cpp
-    src/hpipm_solver.cpp
-    src/planner.cpp)
-
-target_include_directories(rss_ocp_qcqp
-    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${HPIPM_INCLUDE_DIR}")
-
-target_link_libraries(rss_ocp_qcqp PRIVATE "${HPIPM_LIBRARY}" "${BLASFEO_LIBRARY}")
-
-if(MSVC)
-    target_compile_options(rss_ocp_qcqp PRIVATE /W4 /permissive- /EHsc)
-    target_compile_definitions(rss_ocp_qcqp PRIVATE _CRT_SECURE_NO_WARNINGS)
-else()
-    target_compile_options(rss_ocp_qcqp PRIVATE -Wall -Wextra -Wpedantic)
+set(RSS_CPP_PREDICTION_HORIZON "20" CACHE STRING "Compiled C ABI prediction horizon")
+if(NOT RSS_CPP_PREDICTION_HORIZON MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "RSS_CPP_PREDICTION_HORIZON must be a positive integer")
 endif()
-
+option(RSS_BUILD_TESTS "Build standalone native tests" ON)
+option(RSS_BUILD_PIPELINE_BRIDGE "Build the configurable-horizon,N=4 C ABI bridge" ON)
+set(RSS_NATIVE_DEPENDENCY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/speed_abs_native_20261209"
+    CACHE PATH "Matched corrected HPIPM/BLASFEO dependency package")
+if(NOT MINGW OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    message(FATAL_ERROR "The shipped native package requires MinGW-w64 GCC x64. Use scripts/build_current.py or rebuild all dependencies with a matching ABI.")
+endif()
+# Project-local inputs replace the old MSVC cache and test-directory inputs.
+# The corrected object precedes the HMG+T0 archive exactly as in frozen FZ.
+set(HPIPM_INCLUDE_DIR "${RSS_NATIVE_DEPENDENCY_DIR}/include")
+set(HPIPM_LIBRARY "${RSS_NATIVE_DEPENDENCY_DIR}/lib/libhpipm.a")
+set(BLASFEO_LIBRARY "${RSS_NATIVE_DEPENDENCY_DIR}/lib/libblasfeo.a")
+set(HPIPM_CORRECTED_OBJECT "${RSS_NATIVE_DEPENDENCY_DIR}/lib/hpipm_ocp_qcqp_corrected.obj")
+set(RSS_RUNTIME_DLL "${RSS_NATIVE_DEPENDENCY_DIR}/runtime/libwinpthread-1.dll")
+foreach(input IN ITEMS "${HPIPM_INCLUDE_DIR}/hpipm_d_ocp_qcqp.h"
+        "${HPIPM_INCLUDE_DIR}/blasfeo_target.h" "${HPIPM_LIBRARY}"
+        "${BLASFEO_LIBRARY}" "${HPIPM_CORRECTED_OBJECT}" "${RSS_RUNTIME_DLL}")
+    if(NOT EXISTS "${input}")
+        message(FATAL_ERROR "Missing matched native dependency: ${input}")
+    endif()
+endforeach()
+add_library(rss_ocp_qcqp INTERFACE)
+target_include_directories(rss_ocp_qcqp INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${HPIPM_INCLUDE_DIR}")
+target_compile_definitions(rss_ocp_qcqp INTERFACE TARGET_GENERIC USE_C99_MATH
+    RSS_CPP_PREDICTION_HORIZON=${RSS_CPP_PREDICTION_HORIZON})
+target_compile_options(rss_ocp_qcqp INTERFACE -O2)
+target_link_options(rss_ocp_qcqp INTERFACE -static-libgcc -static-libstdc++)
+target_link_libraries(rss_ocp_qcqp INTERFACE
+    "${HPIPM_CORRECTED_OBJECT}" "${HPIPM_LIBRARY}" "${BLASFEO_LIBRARY}" m)
+target_compile_features(rss_ocp_qcqp INTERFACE cxx_std_17)
+function(rss_copy_runtime target)
+    add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND}
+        -E copy_if_different "${RSS_RUNTIME_DLL}" "$<TARGET_FILE_DIR:${target}>")
+endfunction()
 add_executable(rss_ocp_qcqp_demo examples/paper_demo.cpp)
 target_link_libraries(rss_ocp_qcqp_demo PRIVATE rss_ocp_qcqp)
-
+rss_copy_runtime(rss_ocp_qcqp_demo)
+if(RSS_BUILD_PIPELINE_BRIDGE)
+    add_library(rss_cpp_bridge SHARED src/pipeline_bridge.cpp)
+    target_link_libraries(rss_cpp_bridge PUBLIC rss_ocp_qcqp)
+    target_compile_definitions(rss_cpp_bridge PRIVATE RSS_CPP_BRIDGE_EXPORTS)
+    target_link_options(rss_cpp_bridge PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/bridge.map")
+    set_target_properties(rss_cpp_bridge PROPERTIES PREFIX "")
+    rss_copy_runtime(rss_cpp_bridge)
+endif()
 if(RSS_BUILD_TESTS)
     enable_testing()
+    add_executable(rss_candidate_checks_tests tests/candidate_checks_tests.cpp)
+    target_link_libraries(rss_candidate_checks_tests PRIVATE rss_ocp_qcqp)
+    rss_copy_runtime(rss_candidate_checks_tests)
+    add_test(NAME rss_candidate_checks_tests COMMAND rss_candidate_checks_tests)
     add_executable(rss_ocp_qcqp_tests tests/planner_tests.cpp)
     target_link_libraries(rss_ocp_qcqp_tests PRIVATE rss_ocp_qcqp)
+    rss_copy_runtime(rss_ocp_qcqp_tests)
     add_test(NAME rss_ocp_qcqp_tests COMMAND rss_ocp_qcqp_tests)
-    add_test(NAME rss_ocp_qcqp_100_step_demo COMMAND rss_ocp_qcqp_demo)
+    add_test(NAME rss_ocp_qcqp_demo COMMAND rss_ocp_qcqp_demo)
+    add_test(NAME rss_velocity_demo COMMAND rss_ocp_qcqp_demo --tracking-mode velocity)
+    add_executable(rss_velocity_objective_tests tests/velocity_objective_tests.cpp)
+    target_link_libraries(rss_velocity_objective_tests PRIVATE rss_ocp_qcqp)
+    rss_copy_runtime(rss_velocity_objective_tests)
+    add_test(NAME rss_velocity_objective_tests COMMAND rss_velocity_objective_tests)
+    if(RSS_BUILD_PIPELINE_BRIDGE)
+        add_executable(rss_cpp_bridge_tests tests/pipeline_bridge_tests.cpp)
+        target_link_libraries(rss_cpp_bridge_tests PRIVATE rss_cpp_bridge)
+        rss_copy_runtime(rss_cpp_bridge_tests)
+        add_test(NAME rss_cpp_bridge_tests COMMAND rss_cpp_bridge_tests)
+    endif()
 endif()

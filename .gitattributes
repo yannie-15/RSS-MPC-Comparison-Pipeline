@@ -1,0 +1,2 @@
+# Frozen dependency hashes refer to the exact distributed bytes.
+/cpp_ocp_qcqp/deps/** -text

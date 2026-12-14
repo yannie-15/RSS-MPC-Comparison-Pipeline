@@ -1,0 +1,138 @@
+--- a/ocp_qp/x_ocp_qcqp_ipm.c
++++ b/ocp_qp/x_ocp_qcqp_ipm.c
+@@ -594,7 +594,7 @@
+ 
+ void OCP_QCQP_IPM_ARG_SET_T0_INIT(int *value, struct OCP_QCQP_IPM_ARG *arg)
+ 	{
+-	arg->t_lam_min = *value;
++	arg->t0_init = *value;
+ 	OCP_QP_IPM_ARG_SET_T0_INIT(value, arg->qp_arg);
+ 	return;
+ 	}
+@@ -1032,7 +1032,7 @@
+ 			d_lb = qp->d[ii].pa+0;
+ 			d_ub = qp->d[ii].pa+nb[ii]+ng[ii]+nq[ii];
+ 			d_lb_mask = qp->d_mask[ii].pa+0;
+-			d_ub_mask = qp->d_mask[ii].pa+nb[ii]+ng[ii];
++			d_ub_mask = qp->d_mask[ii].pa+nb[ii]+ng[ii]+nq[ii];
+ 			lam_lb = qp_sol->lam[ii].pa+0;
+ 			lam_ub = qp_sol->lam[ii].pa+nb[ii]+ng[ii]+nq[ii];
+ 			t_lb = qp_sol->t[ii].pa+0;
+@@ -1092,6 +1092,8 @@
+ 			lam_ug = qp_sol->lam[ii].pa+2*nb[ii]+ng[ii]+nq[ii];
+ 			d_lg = qp->d[ii].pa+nb[ii];
+ 			d_ug = qp->d[ii].pa+2*nb[ii]+ng[ii]+nq[ii];
++			d_lg_mask = qp->d_mask[ii].pa+nb[ii];
++			d_ug_mask = qp->d_mask[ii].pa+2*nb[ii]+ng[ii]+nq[ii];
+ 			ux = qp_sol->ux[ii].pa;
+ 			GEMV_T(nu[ii]+nx[ii], ng[ii], 1.0, qp->DCt+ii, 0, 0, qp_sol->ux+ii, 0, 0.0, qp_sol->t+ii, nb[ii], qp_sol->t+ii, nb[ii]);
+ 			for(jj=0; jj<ng[ii]; jj++)
+@@ -1355,7 +1357,7 @@
+ 
+ 		GECP(nu[ii]+nx[ii], ng[ii], qcqp->DCt+ii, 0, 0, qp->DCt+ii, 0, 0);
+ 
+-		VECCP(nu[ii]+nx[ii]+2*ns[ii], qcqp->rqz+ii, 0, qp->rqz, 0);
++		VECCP(nu[ii]+nx[ii]+2*ns[ii], qcqp->rqz+ii, 0, qp->rqz+ii, 0);
+ 
+ 		VECCP(2*nb[ii]+2*ng[ii]+2*nq[ii]+2*ns[ii], qcqp->m+ii, 0, qp->m+ii, 0);
+ 
+@@ -1461,7 +1463,10 @@
+ 		// TODO only the 2*nq part needed !!!!!
+ 		VECCP(2*nb[ii]+2*ng[ii]+2*nq[ii]+2*ns[ii], qcqp->d+ii, 0, qp->d+ii, 0);
+ 
+-		GECP(nu[ii]+nx[ii]+1, nu[ii]+ns[ii], qcqp->RSQrq+ii, 0, 0, qp->RSQrq+ii, 0, 0);
++		GECP(nu[ii]+nx[ii]+1, nu[ii]+nx[ii], qcqp->RSQrq+ii, 0, 0, qp->RSQrq+ii, 0, 0);
++
++		// Rebuild the absolute-step gradient from the original objective.
++		VECCP(nu[ii]+nx[ii]+2*ns[ii], qcqp->rqz+ii, 0, qp->rqz+ii, 0);
+ 
+ 		VECSE(nu[ii]+nx[ii], 0.0, ws->qcqp_res_ws->q_adj+ii, 0);
+ 
+@@ -1472,6 +1477,8 @@
+ 			GEAD(nu[ii]+nx[ii], nu[ii]+nx[ii], tmp, &qcqp->Hq[ii][jj], 0, 0, qp->RSQrq+ii, 0, 0);
+ 
+ 			SYMV_L(nu[ii]+nx[ii], 1.0, &qcqp->Hq[ii][jj], 0, 0, qcqp_sol->ux+ii, 0, 0.0, ws->tmp_nuxM+0, 0, ws->tmp_nuxM+0, 0);
++			// g_abs = g0 - sum(lambda * Hq * z) in absolute coordinates.
++			AXPY(nu[ii]+nx[ii], -tmp, ws->tmp_nuxM+0, 0, qp->rqz+ii, 0, qp->rqz+ii, 0);
+ 			COLEX(nu[ii]+nx[ii], qcqp->DCt+ii, 0, ng[ii]+jj, ws->tmp_nuxM+1, 0);
+ 			AXPY(nu[ii]+nx[ii], 1.0, ws->tmp_nuxM+0, 0, ws->tmp_nuxM+1, 0, ws->tmp_nuxM+1, 0);
+ 			COLIN(nu[ii]+nx[ii], ws->tmp_nuxM+1, 0, qp->DCt+ii, 0, ng[ii]+jj);
+@@ -1840,7 +1847,7 @@
+ 		qp_ws->qp_step->b = qp->b;
+ 		qp_ws->qp_step->d = qp->d;
+ 		qp_ws->qp_step->d_mask = qp->d_mask;
+-		qp_ws->qp_step->m = qp_ws->tmp_m;
++		qp_ws->qp_step->m = qp_ws->res->res_m;
+ 
+ 		// alias core workspace
+ 		cws->res_m = qp_ws->qp_step->m->pa;
+@@ -1849,8 +1856,8 @@
+ 		OCP_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 		// compute mu
+-		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->tmp_m, 0);
+-		mu /= cws->nc;
++		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->res->res_m, 0);
++		mu *= cws->nc_mask_inv;
+ 		cws->mu = mu;
+ 
+ 		// IPM loop (absolute formulation)
+@@ -1872,8 +1879,8 @@
+ 			OCP_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 			// compute mu
+-			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->tmp_m, 0);
+-			mu /= cws->nc;
++			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->res->res_m, 0);
++			mu *= cws->nc_mask_inv;
+ 			cws->mu = mu;
+ 			if(kk+1<stat_max)
+ 				stat[stat_m*(kk+1)+6] = mu;
+--- a/dense_qp/x_dense_qcqp_ipm.c
++++ b/dense_qp/x_dense_qcqp_ipm.c
+@@ -1184,6 +1184,9 @@
+ 
+ 	GECP(nv, nv, qcqp->Hv, 0, 0, qp->Hv, 0, 0);
+ 
++	// Rebuild the absolute-step gradient from the original objective.
++	VECCP(nv+2*ns, qcqp->gz, 0, qp->gz, 0);
++
+ 	VECSE(nv, 0.0, ws->qcqp_res_ws->q_adj, 0);
+ 
+ 	for(ii=0; ii<nq; ii++)
+@@ -1192,6 +1195,8 @@
+ 		GEAD(nv, nv, tmp, qcqp->Hq+ii, 0, 0, qp->Hv, 0, 0);
+ 
+ 		SYMV_L(nv, 1.0, qcqp->Hq+ii, 0, 0, qcqp_sol->v, 0, 0.0, ws->tmp_nv+0, 0, ws->tmp_nv+0, 0);
++		// g_abs = g0 - sum(lambda * Hq * z) in absolute coordinates.
++		AXPY(nv, -tmp, ws->tmp_nv+0, 0, qp->gz, 0, qp->gz, 0);
+ 		COLEX(nv, qcqp->Ct, 0, ng+ii, ws->tmp_nv+1, 0);
+ 		AXPY(nv, 1.0, ws->tmp_nv+0, 0, ws->tmp_nv+1, 0, ws->tmp_nv+1, 0);
+ 		COLIN(nv, ws->tmp_nv+1, 0, qp->Ct, 0, ng+ii);
+@@ -1527,7 +1532,7 @@
+ 		qp_ws->qp_step->gz = qp->gz;
+ 		qp_ws->qp_step->b = qp->b;
+ 		qp_ws->qp_step->d = qp->d;
+-		qp_ws->qp_step->m = qp_ws->tmp_m;
++		qp_ws->qp_step->m = qp_ws->res->res_m;
+ 
+ 		// alias core workspace
+ 		cws->res_m = qp_ws->qp_step->m->pa;
+@@ -1536,7 +1541,7 @@
+ 		DENSE_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 		// compute mu
+-		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->tmp_m, 0);
++		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->res->res_m, 0);
+ 		mu /= cws->nc;
+ 		cws->mu = mu;
+ 
+@@ -1559,7 +1564,7 @@
+ 			DENSE_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 			// compute mu
+-			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->tmp_m, 0);
++			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->res->res_m, 0);
+ 			mu /= cws->nc;
+ 			cws->mu = mu;
+ 			if(kk+1<stat_max)

@@ -1,0 +1,283 @@
+From 96e5ffbacc4212b721ca5724d123b80b7da8d71c Mon Sep 17 00:00:00 2001
+From: CookedRice <256054129+yannie-15@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:38:38 +0800
+Subject: [PATCH] Fix complementarity RHS buffer in QCQP ABS drivers
+
+---
+ dense_qp/x_dense_qcqp_ipm.c         |   6 +-
+ ocp_qp/x_ocp_qcqp_ipm.c             |   6 +-
+ test_problems/CMakeLists.txt        |   8 ++
+ test_problems/Makefile              |   1 +
+ test_problems/test_d_qcqp_abs_rhs.c | 171 ++++++++++++++++++++++++++++
+ 5 files changed, 186 insertions(+), 6 deletions(-)
+ create mode 100644 test_problems/test_d_qcqp_abs_rhs.c
+
+diff --git a/dense_qp/x_dense_qcqp_ipm.c b/dense_qp/x_dense_qcqp_ipm.c
+index b161e31..22fd4e5 100644
+--- a/dense_qp/x_dense_qcqp_ipm.c
++++ b/dense_qp/x_dense_qcqp_ipm.c
+@@ -1527,7 +1527,7 @@ void DENSE_QCQP_IPM_SOLVE(struct DENSE_QCQP *qcqp, struct DENSE_QCQP_SOL *qcqp_s
+ 		qp_ws->qp_step->gz = qp->gz;
+ 		qp_ws->qp_step->b = qp->b;
+ 		qp_ws->qp_step->d = qp->d;
+-		qp_ws->qp_step->m = qp_ws->tmp_m;
++		qp_ws->qp_step->m = qp_ws->res->res_m;
+ 
+ 		// alias core workspace
+ 		cws->res_m = qp_ws->qp_step->m->pa;
+@@ -1536,7 +1536,7 @@ void DENSE_QCQP_IPM_SOLVE(struct DENSE_QCQP *qcqp, struct DENSE_QCQP_SOL *qcqp_s
+ 		DENSE_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 		// compute mu
+-		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->tmp_m, 0);
++		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->res->res_m, 0);
+ 		mu /= cws->nc;
+ 		cws->mu = mu;
+ 
+@@ -1559,7 +1559,7 @@ void DENSE_QCQP_IPM_SOLVE(struct DENSE_QCQP *qcqp, struct DENSE_QCQP_SOL *qcqp_s
+ 			DENSE_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 			// compute mu
+-			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->tmp_m, 0);
++			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->res->res_m, 0);
+ 			mu /= cws->nc;
+ 			cws->mu = mu;
+ 			if(kk+1<stat_max)
+diff --git a/ocp_qp/x_ocp_qcqp_ipm.c b/ocp_qp/x_ocp_qcqp_ipm.c
+index b599f20..3c766b1 100644
+--- a/ocp_qp/x_ocp_qcqp_ipm.c
++++ b/ocp_qp/x_ocp_qcqp_ipm.c
+@@ -1840,7 +1840,7 @@ void OCP_QCQP_IPM_SOLVE(struct OCP_QCQP *qcqp, struct OCP_QCQP_SOL *qcqp_sol, st
+ 		qp_ws->qp_step->b = qp->b;
+ 		qp_ws->qp_step->d = qp->d;
+ 		qp_ws->qp_step->d_mask = qp->d_mask;
+-		qp_ws->qp_step->m = qp_ws->tmp_m;
++		qp_ws->qp_step->m = qp_ws->res->res_m;
+ 
+ 		// alias core workspace
+ 		cws->res_m = qp_ws->qp_step->m->pa;
+@@ -1849,7 +1849,7 @@ void OCP_QCQP_IPM_SOLVE(struct OCP_QCQP *qcqp, struct OCP_QCQP_SOL *qcqp_sol, st
+ 		OCP_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 		// compute mu
+-		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->tmp_m, 0);
++		mu = VECMULDOT(cws->nc, qp_sol->lam, 0, qp_sol->t, 0, qp_ws->res->res_m, 0);
+ 		mu /= cws->nc;
+ 		cws->mu = mu;
+ 
+@@ -1872,7 +1872,7 @@ void OCP_QCQP_IPM_SOLVE(struct OCP_QCQP *qcqp, struct OCP_QCQP_SOL *qcqp_sol, st
+ 			OCP_QCQP_UPDATE_QP_ABS_STEP(qcqp, qcqp_sol, qp, qcqp_ws);
+ 
+ 			// compute mu
+-			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->tmp_m, 0);
++			mu = VECMULDOT(cws->nc, qcqp_sol->lam, 0, qcqp_sol->t, 0, qp_ws->res->res_m, 0);
+ 			mu /= cws->nc;
+ 			cws->mu = mu;
+ 			if(kk+1<stat_max)
+diff --git a/test_problems/CMakeLists.txt b/test_problems/CMakeLists.txt
+index 3f90777..118b983 100644
+--- a/test_problems/CMakeLists.txt
++++ b/test_problems/CMakeLists.txt
+@@ -60,3 +60,11 @@ else() # add explicit math library
+ 	target_link_libraries(d_tree_ocp_qp hpipm blasfeo m)
+ endif()
+ 
++
++add_executable(d_qcqp_abs_rhs test_d_qcqp_abs_rhs.c)
++target_include_directories(d_qcqp_abs_rhs PRIVATE "${HPIPM_INCLUDE_DIR}" "${BLASFEO_INCLUDE_DIR}")
++if(CMAKE_C_COMPILER_ID MATCHES MSVC)
++	target_link_libraries(d_qcqp_abs_rhs hpipm blasfeo)
++else()
++	target_link_libraries(d_qcqp_abs_rhs hpipm blasfeo m)
++endif()
+diff --git a/test_problems/Makefile b/test_problems/Makefile
+index efff43c..71cc253 100644
+--- a/test_problems/Makefile
++++ b/test_problems/Makefile
+@@ -81,6 +81,7 @@ test_d_sim \
+ # stand-alone
+ test_d_dense \
+ test_d_dense_qcqp \
++test_d_qcqp_abs_rhs \
+ : %: %.o
+ 	$(CC) -o $@.out $< $(LIBS)
+ 	./$@.out
+diff --git a/test_problems/test_d_qcqp_abs_rhs.c b/test_problems/test_d_qcqp_abs_rhs.c
+new file mode 100644
+index 0000000..8d0496b
+--- /dev/null
++++ b/test_problems/test_d_qcqp_abs_rhs.c
+@@ -0,0 +1,171 @@
++/* Regression for the complementarity RHS buffer used by QCQP SPEED_ABS.
++ *
++ * All test problems are QPs represented through the QCQP APIs (nq == 0):
++ *     min 0.5*z*z + g*z, subject to -1 <= z <= 1.
++ * The OCP case is N=0, nu=0, nx=1 (a free terminal state).
++ * Therefore quadratic-constraint Hessian and gradient updates cannot affect
++ * this regression. No solver settings are changed after set_default().
++ *
++ * Build from the HPIPM root, with BLASFEO installed at $BLASFEO_PATH:
++ * cc -O2 -Iinclude -I$BLASFEO_PATH/include test_problems/test_d_qcqp_abs_rhs.c \
++ *    lib/libhpipm.a $BLASFEO_PATH/lib/libblasfeo.a -lm -o test_qcqp_abs_rhs
++ */
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include <hpipm_d_ocp_qcqp.h>
++#include <hpipm_d_ocp_qcqp_dim.h>
++#include <hpipm_d_ocp_qcqp_ipm.h>
++#include <hpipm_d_ocp_qcqp_res.h>
++#include <hpipm_d_ocp_qcqp_sol.h>
++#include <hpipm_d_dense_qcqp.h>
++#include <hpipm_d_dense_qcqp_dim.h>
++#include <hpipm_d_dense_qcqp_ipm.h>
++#include <hpipm_d_dense_qcqp_res.h>
++#include <hpipm_d_dense_qcqp_sol.h>
++
++static void *allocate(hpipm_size_t size)
++    {
++    void *memory = calloc(1, size ? size : 1);
++    if(!memory)
++        {
++        fputs("allocation failed\n", stderr);
++        exit(2);
++        }
++    return memory;
++    }
++
++static int check(const char *name, enum hpipm_mode mode, double g,
++        int status, int iter, double z, double *res)
++    {
++    const double expected = fmax(-1.0, fmin(1.0, -g));
++    int i;
++    int pass = status==0 && isfinite(z) && fabs(z-expected)<1e-7;
++    for(i=0; i<4; i++)
++        pass = pass && isfinite(res[i]) && res[i]<1e-7;
++    printf("%s mode=%d g=%g status=%d iter=%d z=%.17g expected=%g "
++            "res=[%.3e %.3e %.3e %.3e] %s\n",
++            name, mode, g, status, iter, z, expected,
++            res[0], res[1], res[2], res[3], pass ? "PASS" : "FAIL");
++    return !pass;
++    }
++
++static int test_ocp(enum hpipm_mode mode, double g)
++    {
++    struct d_ocp_qcqp_dim dim;
++    void *dm=allocate(d_ocp_qcqp_dim_memsize(0));
++    d_ocp_qcqp_dim_create(0, &dim, dm);
++    d_ocp_qcqp_dim_set_nx(0, 1, &dim);
++    d_ocp_qcqp_dim_set_nu(0, 0, &dim);
++    d_ocp_qcqp_dim_set_nbx(0, 1, &dim);
++    d_ocp_qcqp_dim_set_nbu(0, 0, &dim);
++    d_ocp_qcqp_dim_set_ng(0, 0, &dim);
++    d_ocp_qcqp_dim_set_nq(0, 0, &dim);
++    d_ocp_qcqp_dim_set_ns(0, 0, &dim);
++    struct d_ocp_qcqp qp;
++    void *qm=allocate(d_ocp_qcqp_memsize(&dim));
++    d_ocp_qcqp_create(&dim, &qp, qm);
++    d_ocp_qcqp_set_all_zero(&qp);
++    double h=1.0, lower=-1.0, upper=1.0;
++    int index=0;
++    d_ocp_qcqp_set_Q(0, &h, &qp);
++    d_ocp_qcqp_set_q(0, &g, &qp);
++    d_ocp_qcqp_set_idxbx(0, &index, &qp);
++    d_ocp_qcqp_set_lbx(0, &lower, &qp);
++    d_ocp_qcqp_set_ubx(0, &upper, &qp);
++
++    struct d_ocp_qcqp_sol sol;
++    void *sm=allocate(d_ocp_qcqp_sol_memsize(&dim));
++    d_ocp_qcqp_sol_create(&dim, &sol, sm);
++    struct d_ocp_qcqp_ipm_arg arg = {0};
++    void *am=allocate(d_ocp_qcqp_ipm_arg_memsize(&dim));
++    d_ocp_qcqp_ipm_arg_create(&dim, &arg, am);
++    d_ocp_qcqp_ipm_arg_set_default(mode, &arg);
++    struct d_ocp_qcqp_ipm_ws ws;
++    void *wm=allocate(d_ocp_qcqp_ipm_ws_memsize(&dim, &arg));
++    d_ocp_qcqp_ipm_ws_create(&dim, &arg, &ws, wm);
++    d_ocp_qcqp_ipm_solve(&qp, &sol, &arg, &ws);
++    int status, iter;
++    double z;
++    d_ocp_qcqp_ipm_get_status(&ws, &status);
++    d_ocp_qcqp_ipm_get_iter(&ws, &iter);
++    d_ocp_qcqp_sol_get_x(0, &sol, &z);
++    struct d_ocp_qcqp_res res;
++    struct d_ocp_qcqp_res_ws rws;
++    void *rm=allocate(d_ocp_qcqp_res_memsize(&dim));
++    void *rwm=allocate(d_ocp_qcqp_res_ws_memsize(&dim));
++    d_ocp_qcqp_res_create(&dim, &res, rm);
++    d_ocp_qcqp_res_ws_create(&dim, &rws, rwm);
++    d_ocp_qcqp_res_compute(&qp, &sol, &res, &rws);
++    d_ocp_qcqp_res_compute_inf_norm(&res);
++    int failed=check("OCP-QCQP", mode, g, status, iter, z, res.res_max);
++    free(rwm); free(rm); free(wm); free(am); free(sm); free(qm); free(dm);
++    return failed;
++    }
++
++static int test_dense(enum hpipm_mode mode, double g)
++    {
++    struct d_dense_qcqp_dim dim;
++    void *dm=allocate(d_dense_qcqp_dim_memsize());
++    d_dense_qcqp_dim_create(&dim, dm);
++    d_dense_qcqp_dim_set_nv(1, &dim);
++    d_dense_qcqp_dim_set_ne(0, &dim);
++    d_dense_qcqp_dim_set_nb(1, &dim);
++    d_dense_qcqp_dim_set_ng(0, &dim);
++    d_dense_qcqp_dim_set_nq(0, &dim);
++    d_dense_qcqp_dim_set_ns(0, &dim);
++    struct d_dense_qcqp qp;
++    void *qm=allocate(d_dense_qcqp_memsize(&dim));
++    d_dense_qcqp_create(&dim, &qp, qm);
++    double h=1.0, lower=-1.0, upper=1.0;
++    int index=0;
++    d_dense_qcqp_set_H(&h, &qp);
++    d_dense_qcqp_set_g(&g, &qp);
++    d_dense_qcqp_set_idxb(&index, &qp);
++    d_dense_qcqp_set_lb(&lower, &qp);
++    d_dense_qcqp_set_ub(&upper, &qp);
++
++    struct d_dense_qcqp_sol sol;
++    void *sm=allocate(d_dense_qcqp_sol_memsize(&dim));
++    d_dense_qcqp_sol_create(&dim, &sol, sm);
++    struct d_dense_qcqp_ipm_arg arg = {0};
++    void *am=allocate(d_dense_qcqp_ipm_arg_memsize(&dim));
++    d_dense_qcqp_ipm_arg_create(&dim, &arg, am);
++    d_dense_qcqp_ipm_arg_set_default(mode, &arg);
++    struct d_dense_qcqp_ipm_ws ws;
++    void *wm=allocate(d_dense_qcqp_ipm_ws_memsize(&dim, &arg));
++    d_dense_qcqp_ipm_ws_create(&dim, &arg, &ws, wm);
++    d_dense_qcqp_ipm_solve(&qp, &sol, &arg, &ws);
++    int status, iter;
++    double z;
++    d_dense_qcqp_ipm_get_status(&ws, &status);
++    d_dense_qcqp_ipm_get_iter(&ws, &iter);
++    d_dense_qcqp_sol_get_v(&sol, &z);
++    struct d_dense_qcqp_res res;
++    struct d_dense_qcqp_res_ws rws;
++    void *rm=allocate(d_dense_qcqp_res_memsize(&dim));
++    void *rwm=allocate(d_dense_qcqp_res_ws_memsize(&dim));
++    d_dense_qcqp_res_create(&dim, &res, rm);
++    d_dense_qcqp_res_ws_create(&dim, &rws, rwm);
++    d_dense_qcqp_res_compute(&qp, &sol, &res, &rws);
++    d_dense_qcqp_res_compute_inf_norm(&res);
++    int failed=check("Dense-QCQP", mode, g, status, iter, z, res.res_max);
++    free(rwm); free(rm); free(wm); free(am); free(sm); free(qm); free(dm);
++    return failed;
++    }
++
++int main(void)
++    {
++    const enum hpipm_mode modes[]={SPEED_ABS, SPEED, ROBUST};
++    const double gradients[]={-2.0, 0.25, 2.0};
++    int i, j, failed=0;
++    for(i=0; i<3; i++)
++        for(j=0; j<3; j++)
++            {
++            failed += test_ocp(modes[i], gradients[j]);
++            failed += test_dense(modes[i], gradients[j]);
++            }
++    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
++    }
+-- 
+2.53.0.windows.2

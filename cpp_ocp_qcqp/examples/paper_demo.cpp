@@ -1,145 +1,102 @@
-#include "rss_mpc/planner.hpp"
+#include "rss/planner.hpp"
+#include "rss/pipeline_bridge.h"
 
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <iomanip>
+#include <cstddef>
 #include <iostream>
-#include <string_view>
-#include <vector>
+#include <string>
 
-namespace {
-
-std::vector<rss_mpc::Pose2D> paperReference(int count) {
-    constexpr std::array<std::array<double, 2>, 5> control{{
-        {{0.0, 0.0}}, {{0.750, 0.250}}, {{0.250, 0.750}},
-        {{1.250, -1.000}}, {{1.000, 0.0}},
-    }};
-    std::vector<rss_mpc::Pose2D> result(static_cast<std::size_t>(count));
-    std::vector<double> cumulative(static_cast<std::size_t>(count), 0.0);
-    for (int sample = 0; sample < count; ++sample) {
-        const double t = static_cast<double>(sample) / static_cast<double>(count - 1);
-        const double one_minus_t = 1.0 - t;
-        const double basis[5] = {
-            std::pow(one_minus_t, 4),
-            4.0 * t * std::pow(one_minus_t, 3),
-            6.0 * t * t * one_minus_t * one_minus_t,
-            4.0 * t * t * t * one_minus_t,
-            std::pow(t, 4),
-        };
-        for (int i = 0; i < 5; ++i) {
-            result[static_cast<std::size_t>(sample)].x += basis[i] * control[i][0];
-            result[static_cast<std::size_t>(sample)].y += basis[i] * control[i][1];
-        }
-        if (sample > 0) {
-            const double dx = result[static_cast<std::size_t>(sample)].x -
-                              result[static_cast<std::size_t>(sample - 1)].x;
-            const double dy = result[static_cast<std::size_t>(sample)].y -
-                              result[static_cast<std::size_t>(sample - 1)].y;
-            cumulative[static_cast<std::size_t>(sample)] =
-                cumulative[static_cast<std::size_t>(sample - 1)] + std::hypot(dx, dy);
+int main(int argc, char** argv)
+{
+    constexpr int kHorizon = RSS_CPP_HORIZON;
+    constexpr int N = 4;
+    rss::RobotConfig<N> config{};
+    for (int i = 1; i < argc; ++i) {
+        const std::string option(argv[i]);
+        if (option == "--tracking-mode" && i+1 < argc) {
+            const std::string value(argv[++i]);
+            if (value == "velocity") config.tracking_mode = rss::TrackingMode::Velocity;
+            else if (value == "position") config.tracking_mode = rss::TrackingMode::Position;
+            else { std::cerr << "Unknown tracking mode\n"; return 2; }
+        } else if (option == "--hpipm-mode" && i+1 < argc) {
+            const std::string value(argv[++i]);
+            if (value == "speed_abs") config.solver_mode = SPEED_ABS;
+            else if (value == "robust") config.solver_mode = ROBUST;
+            else if (value == "speed") config.solver_mode = SPEED;
+            else if (value == "balance") config.solver_mode = BALANCE;
+            else { std::cerr << "Unknown HPIPM mode\n"; return 2; }
+        } else {
+            std::cerr << "Usage: rss_ocp_qcqp_demo [--tracking-mode position|velocity] [--hpipm-mode speed_abs|robust|speed|balance]\n";
+            return 2;
         }
     }
-    const double length = cumulative.back();
-    for (int sample = 0; sample < count; ++sample) {
-        const double arc = cumulative[static_cast<std::size_t>(sample)];
-        result[static_cast<std::size_t>(sample)].psi =
-            2.0 * std::acos(-1.0) * arc * arc / (length * length);
-    }
-    return result;
-}
+    config.wheel_positions_m[0][0] = 0.3275F;
+    config.wheel_positions_m[0][1] = 0.1675F;
+    config.wheel_positions_m[1][0] = -0.3275F;
+    config.wheel_positions_m[1][1] = 0.1675F;
+    config.wheel_positions_m[2][0] = -0.3275F;
+    config.wheel_positions_m[2][1] = -0.1675F;
+    config.wheel_positions_m[3][0] = 0.3275F;
+    config.wheel_positions_m[3][1] = -0.1675F;
+    config.control_period_s = 0.01F;
+    config.Q[0][0] = 30.0F;
+    config.Q[1][1] = 30.0F;
+    config.Q[2][2] = 1.0F;
+    config.R[0][0] = 0.3F;
+    config.R[1][1] = 0.3F;
+    config.R[2][2] = 0.3F;
+    config.max_wheel_speed_mps = 5.0F;
+    config.max_wheel_steering_rate_rad_per_s = 15.7079632679F;
 
-}  // namespace
+    const std::size_t stage_count =
+        static_cast<std::size_t>(kHorizon) + 1U;
+    double reference_pose_world[kHorizon + 1][3]{};
 
-int main(int argc, char** argv) {
-    const bool dump_predictions = argc == 2 &&
-        std::string_view(argv[1]) == "--dump-predictions";
-    if (argc != 1 && !dump_predictions) {
-        std::cerr << "usage: rss_ocp_qcqp_demo [--dump-predictions]\n";
-        return 2;
-    }
+    rss::Planner<kHorizon, N> planner(config);
+    double current_pose_world[3]{};
+    double current_body_velocity[3]{};
 
-    const auto config = rss_mpc::PlannerConfig::paperDefaults();
-    constexpr int paper_steps = 100;
-    const auto full_reference = paperReference(paper_steps);
-    rss_mpc::PlannerInput input;
-    input.current_pose_world = {0.05, 0.1, 0.2};
-    input.current_velocity_body = {0.01, 0.01, 0.01};
+    // The paper/pipeline interface uses a world-frame pose and reference
+    // trajectory, while velocity is measured in the robot body frame.
+    current_pose_world[0] = 2.0F;
+    current_pose_world[1] = -1.0F;
+    current_pose_world[2] = 0.7F;
 
-    std::cout << std::fixed << std::setprecision(10);
-
-    int completed_steps = 0;
-    for (int step = 0; step < paper_steps; ++step) {
-        // Python's 1-based step selects path[:, step-1:step+K], clamping
-        // lookahead beyond the path end to its last reference pose.
-        input.reference_pose_world.clear();
-        for (int lookahead = 0; lookahead <= config.horizon; ++lookahead) {
-            const int index = std::min(step + lookahead, paper_steps - 1);
-            input.reference_pose_world.push_back(full_reference[static_cast<std::size_t>(index)]);
-        }
-
-        // Python constructs a fresh HPIPM solver for each MPC call. Do not
-        // carry the previous step's warm-start variables into a new problem.
-        rss_mpc::RssOcpQcqpPlanner planner(config);
-        const auto result = planner.solve(input);
-        if (step == 0) {
-            std::cout << "first_step_success=" << std::boolalpha << result.diagnostics.success
-                      << " message=\"" << result.diagnostics.message << "\"\n";
-            for (std::size_t i = 0; i < result.u_sequence.size(); ++i) {
-                const auto& u = result.u_sequence[i];
-                std::cout << "first_prediction_u[" << i << "] = ["
-                          << u.x << ", " << u.y << ", " << u.z << "]\n";
-            }
-        }
-        const int accepted_outer = static_cast<int>(std::count_if(
-            result.diagnostics.iterations.begin(), result.diagnostics.iterations.end(),
-            [](const rss_mpc::IterationDiagnostics& iteration) { return iteration.accepted; }));
-        if (!result.diagnostics.success || accepted_outer == 0 ||
-            result.u_sequence.empty() || result.predicted_velocity_body.empty()) {
-            std::cerr << "MPC failed at step " << step + 1
-                      << ": " << result.diagnostics.message
-                      << ", accepted_outer=" << accepted_outer << '\n';
-            for (std::size_t outer = 0; outer < result.diagnostics.iterations.size(); ++outer) {
-                const auto& d = result.diagnostics.iterations[outer];
-                std::cerr << "outer[" << outer << "]: status=" << d.hpipm_status
-                          << " accepted=" << d.accepted
-                          << " ipm_iter=" << d.hpipm_iterations
-                          << " convex_viol=" << d.convex_constraint_violation
-                          << " wheel_viol=" << d.wheel_speed_violation
-                          << " cone_viol=" << d.steering_cone_violation << '\n';
-            }
-            break;
-        }
-
-        if (dump_predictions) {
-            std::cout << std::setprecision(17);
-            for (std::size_t horizon_step = 0; horizon_step < result.u_sequence.size(); ++horizon_step) {
-                const auto& u = result.u_sequence[horizon_step];
-                std::cout << "predicted_u[" << step << "][" << horizon_step << "] = ["
-                          << u.x << ", " << u.y << ", " << u.z << "]\n";
-            }
-            std::cout << std::setprecision(10);
-        }
-
-        // Receding horizon: execute only the first control, then use the
-        // updated body velocity and Euler-integrated world pose at next step.
-        const auto& executed_u = result.u_sequence.front();
-        const auto next_velocity = result.predicted_velocity_body.front();
-        const double psi = input.current_pose_world.psi;
-        const double c = std::cos(psi);
-        const double s = std::sin(psi);
-        input.current_pose_world.x += config.dt * (c * next_velocity.x - s * next_velocity.y);
-        input.current_pose_world.y += config.dt * (s * next_velocity.x + c * next_velocity.y);
-        input.current_pose_world.psi += config.dt * next_velocity.z;
-        input.current_velocity_body = next_velocity;
-        ++completed_steps;
-        std::cout << "executed_u[" << step << "] = ["
-                  << executed_u.x << ", " << executed_u.y << ", " << executed_u.z
-                  << "] accepted_outer=" << accepted_outer << '\n';
+    // Build a zero-error stationary world-frame reference. A real
+    // controller refreshes these K+1 rows and both measurements before
+    // every calculate() call. This paper demo requests the historical
+    // three-refinement experiment explicitly; the library default is two.
+    for (std::size_t stage = 0U; stage < stage_count; ++stage) {
+        reference_pose_world[stage][0] = current_pose_world[0];
+        reference_pose_world[stage][1] = current_pose_world[1];
+        reference_pose_world[stage][2] = current_pose_world[2];
     }
 
-    const auto& pose = input.current_pose_world;
-    std::cout << "completed_steps=" << completed_steps << '/' << paper_steps
-              << " final_pose_world=[" << pose.x << ", " << pose.y << ", " << pose.psi << "]\n";
-    return completed_steps == paper_steps ? 0 : 1;
+    if (config.tracking_mode == rss::TrackingMode::Velocity) {
+        double reference_body_velocity[kHorizon + 1][3]{};
+        current_body_velocity[0] = .5;
+        for (auto& row : reference_body_velocity) row[0] = 1.;
+        planner.calculateVelocity(current_pose_world, reference_body_velocity,
+                                  current_body_velocity, 3);
+    } else {
+        planner.calculate(current_pose_world, reference_pose_world, current_body_velocity, 3);
+    }
+
+    // First predicted body velocity [vx, vy, yaw_rate]. The pointer remains
+    // valid until planner is destroyed and is updated by the next call.
+    const double* velocity = planner.velocity();
+    const auto& execution = planner.executionDiagnostics();
+    std::cout << "{\"tracking_mode\":\""
+              << (config.tracking_mode == rss::TrackingMode::Velocity ? "velocity" : "position")
+              << "\",\"native_state_dimension\":" << planner.nativeStateDimension()
+              << ",\"usable\":" << (execution.usable ? "true" : "false")
+              << ",\"hpipm_status\":" << execution.status
+              << ",\"body_velocity\":[" << velocity[0] << ',' << velocity[1] << ',' << velocity[2] << ']'
+              << ",\"native_nx\":[";
+    const auto& dimensions = planner.nativeDimensions();
+    for (int k = 0; k <= kHorizon; ++k) {
+        if (k) std::cout << ',';
+        std::cout << dimensions.nx[k];
+    }
+    std::cout << "]}\n";
+    return execution.usable ? 0 : 1;
 }

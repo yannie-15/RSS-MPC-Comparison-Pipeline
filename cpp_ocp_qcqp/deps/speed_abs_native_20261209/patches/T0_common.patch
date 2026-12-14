@@ -1,0 +1,11 @@
+--- ocp_qp/x_ocp_qcqp_ipm.c
++++ ocp_qp/x_ocp_qcqp_ipm.c
+@@ -594,7 +594,7 @@
+ 
+ void OCP_QCQP_IPM_ARG_SET_T0_INIT(int *value, struct OCP_QCQP_IPM_ARG *arg)
+ 	{
+-	arg->t_lam_min = *value;
++	arg->t0_init = *value;
+ 	OCP_QP_IPM_ARG_SET_T0_INIT(value, arg->qp_arg);
+ 	return;
+ 	}
