@@ -35,7 +35,7 @@ The example prints the next body velocity, HPIPM status and native state dimensi
 
 ## Run the closed-loop simulation
 
-Use Python 3.12 and the same PowerShell session. Seed 0 provides a built-in 100-step scenario. The position task follows a planar Bézier curve with a heading reference. The velocity commands below request a forward speed of 0.5 m/s.
+Use Python 3.12 and the same PowerShell session. Seed 0 provides a built-in 100-step scenario. The position task follows a planar Bézier curve with a heading reference.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -43,8 +43,6 @@ $env:RSS_CPP_BRIDGE_DLL = (Resolve-Path ./cpp_ocp_qcqp/build/release/rss_cpp_bri
 
 python -m pipeline.main --seed 0 --tracking-mode position --hpipm-mode speed_abs
 python -m pipeline.main --seed 0 --tracking-mode position --hpipm-mode robust
-python -m pipeline.main --seed 0 --tracking-mode velocity --velocity-constant 0.5,0,0 --hpipm-mode speed_abs
-python -m pipeline.main --seed 0 --tracking-mode velocity --velocity-constant 0.5,0,0 --hpipm-mode robust
 ```
 
 Use `--algorithm proposed-3iter-cpp` for three RSS rounds. The default is `proposed-2iter-cpp`. Each HPIPM mode uses its native parameter defaults. To change the compiled horizon, see [build options](cpp_ocp_qcqp/README.md#build-options). Run `python -m pipeline.main --help` for all options.
