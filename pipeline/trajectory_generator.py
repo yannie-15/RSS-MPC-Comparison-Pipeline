@@ -1,17 +1,4 @@
-"""轨迹生成器: (seed_id, K, dt) -> 参考轨迹 + 场景参数.
-
-数据源:
-    - seed_id >= 1: 读 scenario_bank/scenario_seed{N}.mat (MATLAB v7.3 / HDF5, h5py 读取),
-      与现有 MATLAB 批量仿真完全同场景, 结果可直接对比.
-    - seed_id == 0: paper_fixed 固定场景 (论文 Section IV / golden 基准:
-      RSS 式 (21) J≈13.36, RMSE=0.036793, validSteps=100/100).
-
-参考轨迹生成 generate_reference 逐行复刻 core/generateReference.m
-(Bezier 曲线 + 弧长参数化姿态角).
-
-K (预测时域) 传入本模块: 参考轨迹点数由场景 num_steps 决定 (与 MATLAB 一致,
-保证 golden 可比); K 仅用于校验轨迹长度足以覆盖预测窗口.
-"""
+"""内置的论文 Bézier 轨迹与可选 HDF5 场景输入。"""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +7,7 @@ import h5py
 
 from pipeline.params import DT, VehicleParams
 
-# paper_fixed 场景参数 (来源: algorithms/RSS_proposed/config.m + others/paper_reproduction/paper_reproduction.m)
+# RSS 论文第 IV 节，1 秒，100 个采样点。
 PAPER_FIXED_CTRL_PTS = np.array([
     [0.0, 0.0],
     [0.750, 0.250],
@@ -56,16 +43,12 @@ class Trajectory:
 
 
 def generate_reference(ctrl_pts: np.ndarray, num_points: int) -> np.ndarray:
-    """参考轨迹生成 (core/generateReference.m 逐行等价).
+    """采样平面参考位置与航向。
 
     Bezier 曲线 (Bernstein 基) + 姿态角 theta = (2*pi / Lp^2) * s^2 (s 为累积弧长).
     """
     ctrl_pts = np.asarray(ctrl_pts, dtype=np.float64)
-    # MATLAB's linspace(0, 1, N) rounds each interior sample like i/(N-1).
-    # NumPy's linspace multiplies by a precomputed step, which differs by a
-    # few ulps and is enough to change active-set decisions at a zero-wheel-
-    # speed degeneracy.  Spell out the division so the saved MATLAB fixture
-    # is bitwise identical, while retaining the N=1 linspace convention.
+    # Compute each parameter by division for reproducible rounding.
     if num_points < 1:
         raise ValueError(f"num_points 必须 >= 1, 收到 {num_points}")
     if num_points == 1:
@@ -118,10 +101,10 @@ def make_trajectory(seed_id: int, K: int, dt: float = DT,
 
 
 def paper_fixed_trajectory(K: int, dt: float = DT) -> Trajectory:
-    """paper_fixed 固定场景 (golden 基准来源 run_paper_baseline_case.m)."""
+    """生成固定的四轮机器人跟踪场景。"""
     num_steps = PAPER_FIXED_NUM_STEPS
     path = generate_reference(PAPER_FIXED_CTRL_PTS, num_steps)
-    vehicle = VehicleParams()  # 默认值即 config.m: Lx=0.655, Ly=0.335, vimax=5, phidotmax=5*pi
+    vehicle = VehicleParams()
     _check_horizon(K, num_steps, path.shape[1])
     return Trajectory(
         path=path,
@@ -193,7 +176,7 @@ def load_scenario(seed_id: int, K: int, dt: float = DT,
 
 
 def _check_horizon(K: int, num_steps: int, num_path_pts: int):
-    """校验参考轨迹足以覆盖预测窗口 (算法末端 clamp 到最后一点, 与 MATLAB 一致)."""
+    """校验参考轨迹足以覆盖预测窗口，预测超出末端时重复最后一点。"""
     if K < 1:
         raise ValueError(f"K 必须 >= 1, 收到 {K}")
     if num_steps < 1:

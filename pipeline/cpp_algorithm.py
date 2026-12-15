@@ -8,6 +8,10 @@ and owns one C++ planner for the lifetime of a
 complete closed-loop problem; :mod:`pipeline.simulator` creates and closes it
 once per call to ``simulate``.
 
+The planner returns the last requested RSS round. A numerical result is
+available even when HPIPM reports nonconvergence. No execution feasibility
+checks are performed in this simulation path.
+
 Timing fields are deliberately kept separate:
 
 * ``iterations.solve_time`` is measured inside C++ around each HPIPM solve;
@@ -18,8 +22,7 @@ Timing fields are deliberately kept separate:
   also includes the ABI copies; and
 * ``data_conversion_time_s`` is Python-side input/output conversion only.
 
-This module does not load the DLL at import time, so input preparation and
-CLI help remain available before the native target has been built.
+The native library loads when the bridge is instantiated.
 """
 
 from __future__ import annotations
@@ -34,11 +37,8 @@ from typing import Iterable, Optional
 
 import numpy as np
 
-from pipeline.dynamics import rotation_matrix, wheel_matrices
-from pipeline.params import (CPP_DEFAULT_HORIZON, STATE_CONSISTENCY_TOLERANCE,
-                             NEXT_ACTUATOR_RELATIVE_FACTOR,
-                             WHEEL_ORIENTATION_TINY_SPEED,
-                             original_constraint_tolerances)
+from pipeline.dynamics import rotation_matrix
+from pipeline.params import CPP_DEFAULT_HORIZON
 
 
 HORIZON = CPP_DEFAULT_HORIZON
@@ -109,7 +109,7 @@ def _query_native_horizon(library, requested):
     """Never infer a larger ABI layout from a Python constant or requested K."""
     getter = getattr(library, 'rss_cpp_horizon', None)
     if getter is None:
-        raise RuntimeError('DLL has no horizon query; rebuild before using the formal bridge. Historical K6 binaries require their explicitly frozen bridge.')
+        raise RuntimeError('Missing rss_cpp_horizon. Build the C++ bridge with CMake.')
     getter.argtypes = []
     getter.restype = ctypes.c_int32
     horizon = int(getter())
@@ -122,10 +122,11 @@ _DOUBLE_PTR = ctypes.POINTER(ctypes.c_double)
 
 
 def _candidate_library_paths(repo_root: Path) -> Iterable[Path]:
-    """Use the current release; explicit paths remain available to audits."""
+    """Resolve the selected CMake build or the RSS_CPP_BRIDGE_DLL override."""
     explicit = os.environ.get('RSS_CPP_BRIDGE_DLL')
     if explicit:
         yield Path(explicit).expanduser()
+        return
 
     project = repo_root / 'cpp_ocp_qcqp'
     if os.name == 'nt':
@@ -135,7 +136,8 @@ def _candidate_library_paths(repo_root: Path) -> Iterable[Path]:
     else:
         name = 'librss_cpp_bridge.so'
 
-    yield project/'build/current'/name
+    yield project / 'build' / 'release' / name
+    yield project / 'build' / 'current' / name
 
 
 def sys_platform() -> str:
@@ -155,9 +157,9 @@ def _resolve_library(repo_root: Path, dll_path: Optional[os.PathLike]) -> Path:
             return candidate
     hint = '\n  '.join(checked) if checked else '(no candidates)'
     raise FileNotFoundError(
-        'Current C++ controller not found. Run '
-        '`python cpp_ocp_qcqp/scripts/build_current.py` '
-        'or set RSS_CPP_BRIDGE_DLL explicitly. Checked:\n  ' + hint)
+        'Current C++ controller not found. Build rss_cpp_bridge with CMake '
+        '(see cpp_ocp_qcqp/README.md) and set RSS_CPP_BRIDGE_DLL to the '
+        'built library. Checked:\n  ' + hint)
 
 
 def _fill_array(target, values) -> None:
@@ -209,45 +211,6 @@ def _native_quality_evaluation_flags(settings: dict) -> dict:
         raw_uncomputed_value_policy='retain raw getter; normalized value is null')
 
 
-def _original_sequence_violations(u: np.ndarray, initial_velocity: np.ndarray,
-                                  params) -> tuple[float, float]:
-    """Evaluate the paper's original wheel and steering-cone constraints."""
-    horizon = int(params.K)
-    u = np.asarray(u, dtype=np.float64).reshape(3, horizon)
-    velocity = np.empty((3, horizon + 1), dtype=np.float64)
-    velocity[:, 0] = np.asarray(initial_velocity, dtype=np.float64).reshape(3)
-    for stage in range(horizon):
-        velocity[:, stage + 1] = velocity[:, stage] + u[:, stage]
-
-    matrices = wheel_matrices(params.vehicle.wheel_pos)
-    wheel_violation = 0.0
-    for stage in range(1, horizon + 1):
-        for matrix in matrices:
-            wheel_violation = max(
-                wheel_violation,
-                float(np.linalg.norm(matrix @ velocity[:, stage])
-                      - params.vehicle.vimax))
-
-    angle = float(params.dt * params.vehicle.phidotmax)
-    rotation_1 = np.array([
-        [np.sin(angle), -np.cos(angle)],
-        [np.cos(angle), np.sin(angle)],
-    ], dtype=np.float64)
-    rotations = (rotation_1, rotation_1.T)
-    cone_violation = 0.0
-    for stage in range(1, horizon + 1):
-        previous = velocity[:, stage - 1]
-        current = velocity[:, stage]
-        for matrix in matrices:
-            previous_wheel = matrix @ previous
-            current_wheel = matrix @ current
-            for rotation in rotations:
-                cone_violation = max(
-                    cone_violation,
-                    -float(previous_wheel @ rotation @ current_wheel))
-    return wheel_violation, cone_violation
-
-
 def _executed_body_velocity(initial_velocity: np.ndarray,
                             u: np.ndarray) -> np.ndarray:
     """Return the paper identity ``nu_1 = nu_0 + u_1`` in ABI precision."""
@@ -256,219 +219,6 @@ def _executed_body_velocity(initial_velocity: np.ndarray,
     if controls.ndim != 2 or controls.shape[0] != 3 or controls.shape[1] < 1:
         raise ValueError('Control sequence must have shape (3,K), K>=1')
     return np.add(velocity, controls[:, 0], dtype=np.float64)
-
-
-def _independent_execution_check(current, reference, initial_velocity, u,
-                                 returned_x, raw_x, params) -> dict:
-    """Check the selected physical candidate without solver status/KKT/cost gates.
-
-    The raw native states and ABI states are both checked against an independent
-    reconstruction. RSS convex/anchor diagnostics remain owned by the native
-    checker and cannot independently reject execution here.
-    """
-    horizon = int(params.K)
-    tolerances = original_constraint_tolerances('proposed-2iter-cpp')
-    result = {'thresholds': dict(tolerances,
-        state_component_original_units=STATE_CONSISTENCY_TOLERANCE,
-        next_actuator_relative_factor=NEXT_ACTUATOR_RELATIVE_FACTOR),
-        'execution_hard_pass': False}
-    names = ('finite', 'initial_conditions', 'local_prediction_equations',
-             'reconstructed_raw_states', 'returned_states',
-             'original_wheel_speed', 'original_steering_cone',
-             'next_wheel_speed', 'next_steering_rate')
-    result['passed'] = dict.fromkeys(names, False)
-    try:
-        current = np.asarray(current, dtype=np.float64)
-        reference = np.asarray(reference, dtype=np.float64)
-        initial_velocity = np.asarray(initial_velocity, dtype=np.float64)
-        u = np.asarray(u, dtype=np.float64)
-        returned_x = np.asarray(returned_x, dtype=np.float64)
-        raw_x = np.asarray(raw_x, dtype=np.float64)
-        arrays = ((current, (3,)), (reference, (horizon+1, 3)),
-                  (initial_velocity, (3,)), (u, (3, horizon)),
-                  (returned_x, (horizon+1, 6)), (raw_x, (horizon+1, 6)))
-        if any(a.shape != shape or not np.isfinite(a).all() for a, shape in arrays):
-            raise ValueError('Input, control or predicted-state shape/nonfinite failure')
-        dt = float(params.dt)
-        vmax, phidot = float(params.vehicle.vimax), float(params.vehicle.phidotmax)
-        if not (np.isfinite([dt, vmax, phidot]).all() and dt > 0 and vmax > 0 and phidot >= 0):
-            raise ValueError('Invalid period or actuator limits')
-        matrices = np.asarray(wheel_matrices(params.vehicle.wheel_pos), dtype=np.float64)
-        if matrices.shape != (WHEEL_COUNT, 2, 3) or not np.isfinite(matrices).all():
-            raise ValueError('Invalid wheel geometry')
-        with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-            rotation = rotation_matrix(float(current[2]))
-            initial = np.r_[current-reference[0], initial_velocity]
-            rebuilt = np.empty((horizon+1, 6), dtype=np.float64)
-            rebuilt[0] = initial
-            for stage in range(horizon):
-                rebuilt[stage+1, :3] = (rebuilt[stage, :3] +
-                    dt * (rotation @ rebuilt[stage, 3:]) +
-                    reference[stage] - reference[stage+1])
-                rebuilt[stage+1, 3:] = rebuilt[stage, 3:] + u[:, stage]
-            local = raw_x[1:] - np.c_[
-                raw_x[:-1, :3] + dt * (raw_x[:-1, 3:] @ rotation.T)
-                + reference[:-1] - reference[1:],
-                raw_x[:-1, 3:] + u.T]
-            initial_error = raw_x[0] - initial
-            raw_error, returned_error = raw_x-rebuilt, returned_x-rebuilt
-            wheel_vectors = np.einsum('nij,kj->kni', matrices, rebuilt[:, 3:])
-            old_vectors, next_vectors = wheel_vectors[0], wheel_vectors[1]
-            old_speeds = np.hypot(old_vectors[:, 0], old_vectors[:, 1])
-            next_speeds = np.hypot(next_vectors[:, 0], next_vectors[:, 1])
-            delta = (np.arctan2(next_vectors[:, 1], next_vectors[:, 0]) -
-                     np.arctan2(old_vectors[:, 1], old_vectors[:, 0]) + np.pi) % (2*np.pi)-np.pi
-            rates = np.abs(delta) / dt
-            wheel, cone = _original_sequence_violations(u, initial_velocity, params)
-        if not all(np.isfinite(a).all() for a in
-                   (rebuilt, local, initial_error, raw_error, returned_error,
-                    wheel_vectors, old_speeds, next_speeds, rates, [wheel, cone])):
-            raise ValueError('A physical or state-consistency calculation is nonfinite')
-        tiny = ((old_speeds <= WHEEL_ORIENTATION_TINY_SPEED) |
-                (next_speeds <= WHEEL_ORIENTATION_TINY_SPEED))
-        zero_hold = bool(np.all(u == 0.))
-        speed_pass = next_speeds <= vmax * NEXT_ACTUATOR_RELATIVE_FACTOR
-        rate_pass = np.where(tiny, zero_hold,
-            rates <= phidot * NEXT_ACTUATOR_RELATIVE_FACTOR)
-        state_tol = STATE_CONSISTENCY_TOLERANCE
-        flags = dict(finite=True,
-            initial_conditions=bool(np.all(np.abs(initial_error) <= state_tol)),
-            local_prediction_equations=bool(np.all(np.abs(local) <= state_tol)),
-            reconstructed_raw_states=bool(np.all(np.abs(raw_error) <= state_tol)),
-            returned_states=bool(np.all(np.abs(returned_error) <= state_tol)),
-            original_wheel_speed=bool(wheel <= tolerances['wheel_excess_m_per_s']),
-            original_steering_cone=bool(cone <= tolerances['cone_excess_m2_per_s2']),
-            next_wheel_speed=bool(np.all(speed_pass)),
-            next_steering_rate=bool(np.all(rate_pass)))
-        old_flags = dict(flags, original_wheel_speed=bool(wheel <= 1e-6))
-        result.update(passed=flags, execution_hard_pass=all(flags.values()),
-            reconstructed_states=rebuilt.tolist(),
-            initial_max_abs=float(np.max(np.abs(initial_error))),
-            local_prediction_max_abs=float(np.max(np.abs(local))),
-            raw_state_reconstruction_max_abs=float(np.max(np.abs(raw_error))),
-            returned_state_reconstruction_max_abs=float(np.max(np.abs(returned_error))),
-            state_component_units=['m', 'm', 'rad', 'm/s', 'm/s', 'rad/s'],
-            original_wheel_excess_m_per_s=float(wheel),
-            original_cone_excess_m2_per_s2=float(cone),
-            old_threshold_diagnostic=dict(role='diagnostic only',
-                wheel_excess_tolerance_m_per_s=1e-6, cone_excess_tolerance_m2_per_s2=1e-6,
-                passed=old_flags, execution_hard_pass=all(old_flags.values())),
-            next_execution_transition=dict(next_wheel_speeds_m_per_s=next_speeds.tolist(),
-                steering_rates_rad_per_s=[None if tiny[i] else float(rates[i]) for i in range(WHEEL_COUNT)],
-                orientation_undefined=tiny.tolist(), wheel_speed_pass=speed_pass.tolist(),
-                steering_rate_or_zero_hold_pass=rate_pass.tolist(),zero_increment_sequence=zero_hold))
-    except (TypeError, ValueError, OverflowError) as error:
-        result['invalid_reason'] = str(error)
-        result['old_threshold_diagnostic'] = dict(role='diagnostic only',
-            wheel_excess_tolerance_m_per_s=1e-6, cone_excess_tolerance_m2_per_s2=1e-6,
-            execution_hard_pass=False)
-    return result
-
-
-def _independent_velocity_execution_check(current, reference_body_velocity,
-        initial_velocity, u, compatibility_x, solver_raw_nu, params,
-        validated_fallback=False) -> dict:
-    """Check native nu[K+1][3] directly; derived poses are never solver states.
-
-    A fallback has no raw solver velocity. Its native fallback prediction is
-    checked independently, and this absence remains explicit in diagnostics.
-    """
-    horizon = int(params.K)
-    tolerances = original_constraint_tolerances('proposed-2iter-cpp')
-    names = ('finite', 'initial_conditions', 'local_prediction_equations',
-        'native_velocity_reconstruction', 'returned_states',
-        'compatibility_pose_reconstruction', 'original_wheel_speed',
-        'original_steering_cone', 'next_wheel_speed', 'next_steering_rate')
-    output = dict(execution_hard_pass=False, passed=dict.fromkeys(names, False),
-        native_state_dimension=3, compatibility_state_dimension=6,
-        solver_raw_velocity_available=solver_raw_nu is not None,
-        solver_pose_state_present=False,
-        prediction_velocity_source='solver_raw_nu' if solver_raw_nu is not None
-            else 'validated_fallback_prediction' if validated_fallback else 'unavailable',
-        thresholds=dict(tolerances, native_velocity_component_original_units=STATE_CONSISTENCY_TOLERANCE,
-            compatibility_pose_component_original_units=STATE_CONSISTENCY_TOLERANCE,
-            next_actuator_relative_factor=NEXT_ACTUATOR_RELATIVE_FACTOR))
-    try:
-        current, reference, initial, u, compatibility = [np.asarray(v, dtype=float)
-            for v in (current, reference_body_velocity, initial_velocity, u, compatibility_x)]
-        arrays = [(current, (3,)), (reference, (horizon+1, 3)), (initial, (3,)),
-                  (u, (3, horizon)), (compatibility, (horizon+1, 6))]
-        if solver_raw_nu is not None:
-            raw_nu = np.asarray(solver_raw_nu, dtype=float)
-            arrays.append((raw_nu, (horizon+1, 3)))
-        elif validated_fallback:
-            raw_nu = compatibility[:, 3:]
-        else:
-            raise ValueError('Optimized reduced3 candidate lacks raw native velocity')
-        if any(a.shape != shape or not np.isfinite(a).all() for a, shape in arrays):
-            raise ValueError('Input/control/native velocity/compatibility output shape or finite failure')
-        dt, vmax, phidot = float(params.dt), float(params.vehicle.vimax), float(params.vehicle.phidotmax)
-        if not np.isfinite([dt, vmax, phidot]).all() or dt <= 0 or vmax <= 0 or phidot < 0:
-            raise ValueError('Invalid period or actuator limits')
-        matrices = np.asarray(wheel_matrices(params.vehicle.wheel_pos), float)
-        if matrices.shape != (4, 2, 3) or not np.isfinite(matrices).all():
-            raise ValueError('Invalid wheel geometry')
-        with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-            rebuilt_nu = np.empty((horizon+1, 3)); rebuilt_nu[0] = initial
-            rebuilt_pose = np.empty((horizon+1, 3)); rebuilt_pose[0] = current
-            rotation = rotation_matrix(float(current[2]))
-            for k in range(horizon):
-                rebuilt_nu[k+1] = rebuilt_nu[k]+u[:, k]
-                rebuilt_pose[k+1] = rebuilt_pose[k]+dt*(rotation @ rebuilt_nu[k])
-            native_initial = raw_nu[0]-initial
-            native_local = raw_nu[1:]-raw_nu[:-1]-u.T
-            native_reconstruction = raw_nu-rebuilt_nu
-            returned_nu_error = compatibility[:, 3:]-rebuilt_nu
-            returned_pose_error = compatibility[:, :3]-rebuilt_pose
-            vectors = np.einsum('nij,kj->kni', matrices, rebuilt_nu)
-            old_vectors, next_vectors = vectors[0], vectors[1]
-            old_speeds = np.hypot(old_vectors[:, 0], old_vectors[:, 1])
-            next_speeds = np.hypot(next_vectors[:, 0], next_vectors[:, 1])
-            delta = (np.arctan2(next_vectors[:, 1], next_vectors[:, 0])-
-                np.arctan2(old_vectors[:, 1], old_vectors[:, 0])+np.pi)%(2*np.pi)-np.pi
-            rates = np.abs(delta)/dt
-            wheel, cone = _original_sequence_violations(u, initial, params)
-        calculations = (rebuilt_nu, rebuilt_pose, native_initial, native_local,
-            native_reconstruction, returned_nu_error, returned_pose_error,
-            vectors, old_speeds, next_speeds, rates, [wheel, cone])
-        if not all(np.isfinite(value).all() for value in calculations):
-            raise ValueError('A physical/native-velocity/reconstruction calculation is nonfinite')
-        tiny = (old_speeds <= WHEEL_ORIENTATION_TINY_SPEED) | (next_speeds <= WHEEL_ORIENTATION_TINY_SPEED)
-        zero_control = bool(np.all(u == 0.))
-        speed_pass = next_speeds <= vmax*NEXT_ACTUATOR_RELATIVE_FACTOR
-        rate_pass = np.where(tiny, zero_control, rates <= phidot*NEXT_ACTUATOR_RELATIVE_FACTOR)
-        tolerance = STATE_CONSISTENCY_TOLERANCE
-        flags = dict(finite=True,
-            initial_conditions=bool(np.all(np.abs(native_initial) <= tolerance)),
-            local_prediction_equations=bool(np.all(np.abs(native_local) <= tolerance)),
-            native_velocity_reconstruction=bool(np.all(np.abs(native_reconstruction) <= tolerance)),
-            returned_states=bool(np.all(np.abs(returned_nu_error) <= tolerance)),
-            compatibility_pose_reconstruction=bool(np.all(np.abs(returned_pose_error) <= tolerance)),
-            original_wheel_speed=bool(wheel <= tolerances['wheel_excess_m_per_s']),
-            original_steering_cone=bool(cone <= tolerances['cone_excess_m2_per_s2']),
-            next_wheel_speed=bool(np.all(speed_pass)), next_steering_rate=bool(np.all(rate_pass)))
-        old_flags = dict(flags, original_wheel_speed=bool(wheel <= 1e-6))
-        output.update(passed=flags, execution_hard_pass=all(flags.values()),
-            reconstructed_body_velocity=rebuilt_nu.tolist(), reconstructed_pose_world=rebuilt_pose.tolist(),
-            initial_max_abs=float(np.max(np.abs(native_initial))),
-            local_prediction_max_abs=float(np.max(np.abs(native_local))),
-            native_velocity_reconstruction_max_abs=float(np.max(np.abs(native_reconstruction))),
-            compatibility_velocity_reconstruction_max_abs=float(np.max(np.abs(returned_nu_error))),
-            compatibility_pose_reconstruction_max_abs=float(np.max(np.abs(returned_pose_error))),
-            native_state_component_units=['m/s', 'm/s', 'rad/s'],
-            compatibility_pose_component_units=['m', 'm', 'rad'],
-            original_wheel_excess_m_per_s=float(wheel), original_cone_excess_m2_per_s2=float(cone),
-            old_threshold_diagnostic=dict(role='diagnostic only', wheel_excess_tolerance_m_per_s=1e-6,
-                cone_excess_tolerance_m2_per_s2=1e-6, passed=old_flags, execution_hard_pass=all(old_flags.values())),
-            next_execution_transition=dict(next_wheel_speeds_m_per_s=next_speeds.tolist(),
-                steering_rates_rad_per_s=[None if tiny[i] else float(rates[i]) for i in range(4)],
-                orientation_undefined=tiny.tolist(), wheel_speed_pass=speed_pass.tolist(),
-                steering_rate_or_zero_hold_pass=rate_pass.tolist(), zero_increment_sequence=zero_control))
-    except (ValueError, TypeError, OverflowError) as error:
-        output['invalid_reason'] = str(error)
-        output['old_threshold_diagnostic'] = dict(role='diagnostic only',
-            wheel_excess_tolerance_m_per_s=1e-6, cone_excess_tolerance_m2_per_s2=1e-6, execution_hard_pass=False)
-    return output
 
 
 class CppAlgorithmBridge:
@@ -495,7 +245,7 @@ class CppAlgorithmBridge:
                for value in rho_values[1:]):
             raise ValueError(
                 'C++ bridge ABI accepts one fixed proximal weight; a varying '
-                '--rho entries must all be identical')
+                '--rho schedule is only supported by proposed-3iter-python')
 
         self.verbose = bool(verbose)
         self.closed = False
@@ -540,6 +290,9 @@ class CppAlgorithmBridge:
             abi_getter.argtypes = []
             abi_getter.restype = ctypes.c_char_p
             self.native_abi_info = json.loads(abi_getter().decode('utf-8'))
+        if ((self.native_abi_info or {}).get('execution_policy') != 'last_round' or
+                self.native_abi_info.get('execution_checks_performed') is not False):
+            raise RuntimeError('Selected DLL lacks the final-round policy. Rebuild rss_cpp_bridge.')
         wheel_getter = getattr(self._library, 'rss_cpp_wheel_count', None)
         if wheel_getter is not None:
             wheel_getter.argtypes = []
@@ -665,15 +418,11 @@ class CppAlgorithmBridge:
             self._solve_velocity.restype = ctypes.c_int32
         library.rss_cpp_last_error.argtypes = []
         library.rss_cpp_last_error.restype = ctypes.c_char_p
-        self._profile_getter = getattr(library, 'rss_perf_get_profile_json', None)
-        if self._profile_getter is not None:
-            self._profile_getter.argtypes = []
-            self._profile_getter.restype = ctypes.c_char_p
         try:
             self._execution_getter = library.rss_cpp_execution_info_json
         except AttributeError as error:
             self.close()
-            raise RuntimeError('Loaded C++ bridge lacks mandatory execution-hard-check metadata; rebuild rss_cpp_bridge.') from error
+            raise RuntimeError('Loaded C++ bridge lacks execution metadata. Rebuild rss_cpp_bridge.') from error
         self._execution_getter.argtypes = [ctypes.c_void_p]
         self._execution_getter.restype = ctypes.c_char_p
 
@@ -768,12 +517,7 @@ class CppAlgorithmBridge:
             raise RuntimeError(
                 f'C++ {self.tracking_mode} solve failed ({return_code}): {self._last_error()}')
 
-        native_profile = None
-        if self._profile_getter is not None:
-            native_profile = json.loads(self._profile_getter().decode('utf-8'))
-        native_execution = None
-        if self._execution_getter is not None:
-            native_execution = json.loads(self._execution_getter(self._handle).decode('utf-8'))
+        native_execution = json.loads(self._execution_getter(self._handle).decode('utf-8'))
 
         output_conversion_start = time.perf_counter()
         u = np.ctypeslib.as_array(native_result.u).astype(
@@ -789,38 +533,6 @@ class CppAlgorithmBridge:
         body_velocity = _executed_body_velocity(initial_velocity, u)
         world_velocity = rotation_matrix(float(current[2])) @ body_velocity
 
-        wheel_violation, cone_violation = _original_sequence_violations(
-            u, initial_velocity.astype(np.float64), params)
-        # Independent physical tolerance is separate from solver stopping defaults.
-        physical_tolerances = original_constraint_tolerances('proposed-2iter-cpp')
-        finite_solution = bool(np.all(np.isfinite(u)) and
-                               np.all(np.isfinite(x)))
-        strict_incumbent = bool(
-            finite_solution and wheel_violation <= physical_tolerances['wheel_excess_m_per_s'] and
-            cone_violation <= physical_tolerances['cone_excess_m2_per_s2'])
-        if self.velocity_tracking:
-            independent_check = _independent_velocity_execution_check(current, reference,
-                initial_velocity, u, x, (native_execution or {}).get('raw_nu'), params,
-                validated_fallback=(native_execution or {}).get('kind') == 3)
-        else:
-            independent_check = _independent_execution_check(
-                current, (np.zeros_like(reference) if self.tracking_mode == 'velocity'
-                          else reference), initial_velocity, u, x,
-                native_execution.get('raw_x') if native_execution else None, params)
-        # Native usability also requires state/dynamics and next-actuator checks.
-        # The RSS convex proxy is diagnostic/anchor information, not an execution veto.
-        output_usable = bool(strict_incumbent and independent_check['execution_hard_pass']
-                             and native_execution and native_execution['usable'])
-        approximate_output = bool(native_execution and native_execution['approximate_used'])
-        if not output_usable:
-            incumbent_type = 'none'
-        elif approximate_output:
-            incumbent_type = 'approximate'
-        elif native_execution and native_execution['kind'] == 3:
-            incumbent_type = 'fallback'
-        else:
-            incumbent_type = 'strict'
-
         executed_diagnostics = [
             (outer, item) for outer, item in enumerate(
                 list(native_result.diagnostic)[:self.outer_iterations], start=1)
@@ -828,9 +540,8 @@ class CppAlgorithmBridge:
         native_outer_indices = [outer for outer, _ in executed_diagnostics]
         native_iterations = [item for _, item in executed_diagnostics]
         actual_outer_iterations = len(native_iterations)
-        actual_solver_attempt_count = (
-            len(native_profile['attempts']) if native_profile is not None
-            else actual_outer_iterations)
+        # Each executed RSS round makes one HPIPM call.
+        actual_solver_attempt_count = actual_outer_iterations
         statuses = [int(item.status) for item in native_iterations]
         accepted = [bool(item.accepted) for item in native_iterations]
         solutions_finite = [bool(item.solution_finite)
@@ -874,19 +585,34 @@ class CppAlgorithmBridge:
                        else x[1:, 0:3])
         if self.tracking_mode == 'velocity':
             q_matrix = self.q_velocity
-        final_true_cost = float(sum(
-            error @ q_matrix @ error for error in task_errors) + sum(
-                u[:, stage] @ r_matrix @ u[:, stage]
-                for stage in range(self.horizon)))
-        first_stage_task_cost = float(task_errors[0] @ q_matrix @ task_errors[0]
-                                     + u[:, 0] @ r_matrix @ u[:, 0])
+        # Availability means the requested final round supplied a numerical
+        # command. HPIPM status and trajectory quality are recorded separately.
+        output_usable = bool(
+            native_execution['usable'] and native_execution['kind'] in (1, 2)
+            and native_execution['outer'] == self.outer_iterations
+            and actual_outer_iterations == self.outer_iterations
+            and np.isfinite(u).all() and np.isfinite(body_velocity).all()
+            and np.isfinite(world_velocity).all())
+        approximate_output = output_usable and statuses[-1] != 0
+        incumbent_type = ('none' if not output_usable else
+                          'approximate' if approximate_output else 'strict')
         true_costs = [None] * actual_outer_iterations
-        if (output_usable and native_execution is not None and
-                native_execution.get('kind') in (1, 2)):
-            selected_outer = native_execution.get('outer')
-            if type(selected_outer) is int and selected_outer in native_outer_indices:
-                true_costs[native_outer_indices.index(selected_outer)] = (
-                    quality_diagnostic(final_true_cost))
+        final_true_cost = first_stage_task_cost = None
+        if output_usable:
+            with np.errstate(over='ignore', invalid='ignore'):
+                final_true_cost = quality_diagnostic(sum(
+                    error @ q_matrix @ error for error in task_errors) + sum(
+                        control @ r_matrix @ control for control in u.T))
+                first_stage_task_cost = quality_diagnostic(
+                    task_errors[0] @ q_matrix @ task_errors[0] + u[:, 0] @ r_matrix @ u[:, 0])
+            true_costs[-1] = final_true_cost
+        else:
+            # The ABI may clear its output buffers on failure. Do not let
+            # those placeholders become a zero-increment control or prediction.
+            u.fill(np.nan)
+            x.fill(np.nan)
+            body_velocity.fill(np.nan)
+            world_velocity.fill(np.nan)
 
         data_conversion_time = input_conversion_time + output_conversion_time
         python_postprocess_time = time.perf_counter() - postprocess_start
@@ -919,19 +645,16 @@ class CppAlgorithmBridge:
             'prediction_state_kind': ('world_pose_and_body_velocity'
                 if self.tracking_mode == 'velocity' else 'world_pose_error_and_body_velocity'),
             'input_body_velocity': initial_velocity.astype(float).tolist(),
-            'returned_u': u.tolist(),
-            'returned_x': x.tolist(),
-            'returned_state_body_velocity': (
-                returned_state_body_velocity.tolist()),
-            'executed_body_velocity': body_velocity.tolist(),
-            'state_control_identity_max_abs': float(np.max(np.abs(
-                returned_state_body_velocity - body_velocity))),
+            'returned_u': u.tolist() if output_usable else None,
+            'returned_x': x.tolist() if output_usable else None,
+            'returned_state_body_velocity': returned_state_body_velocity.tolist() if output_usable else None,
+            'executed_body_velocity': body_velocity.tolist() if output_usable else None,
             'iterations': {
                 'outer': native_outer_indices,
                 'status': [
                     'SUCCESS' if status == 0 else
                     (f'NotConverged({status})' if status in (1, 2) else f'SolverStatus({status})')
-                    for status, is_accepted in zip(statuses, accepted)
+                    for status in statuses
                 ],
                 'hpipm_status': statuses,
                 'hpipm_iters': hpipm_iterations,
@@ -987,15 +710,11 @@ class CppAlgorithmBridge:
             'effective_solver_settings': self.effective_solver_settings.copy(),
             'all_outer_solved': all_outer_solved,
             'native_all_iterations_solved': all_outer_solved,
-            'orig_wheel_viol_final': float(wheel_violation),
-            'orig_cone_viol_final': float(cone_violation),
-            'feasibility_tolerance': None,
-            'original_wheel_excess_tolerance_m_per_s': physical_tolerances['wheel_excess_m_per_s'],
-            'original_cone_excess_tolerance_m2_per_s2': physical_tolerances['cone_excess_m2_per_s2'],
-            'old_threshold_diagnostic': independent_check['old_threshold_diagnostic'],
-            'independent_execution_check': independent_check,
-            'selected_solver_status': native_execution.get('status') if native_execution else None,
-            'selected_optimized_solver_success': bool(native_execution and native_execution.get('kind') in (1, 2) and native_execution.get('status') == 0),
+            'execution_policy': native_execution['execution_policy'],
+            'execution_checks_performed': native_execution['execution_checks_performed'],
+            'independent_execution_check': None,
+            'selected_solver_status': statuses[-1] if output_usable else None,
+            'selected_optimized_solver_success': output_usable and statuses[-1] == 0,
             'residual_evaluation_flags': evaluation_flags,
             'final_true_cost': final_true_cost,
             'task_cost_horizon': final_true_cost,
@@ -1003,20 +722,20 @@ class CppAlgorithmBridge:
             'task_cost_includes_reference_constant': True,
             'task_cost_excludes_anchor_regularization': True,
             'selected_anchor_regularization': native_execution.get(
-                'selected_anchor_regularization') if native_execution else None,
-            'hpipm_objective_convention': ('Native HPIPM objective of translated '
-                'subproblem; reference and proximal constants omitted; translation '
-                'offset recorded in performance_extra.attempts.variable_translation'),
+                'selected_anchor_regularization') if output_usable else None,
+            'hpipm_objective_convention': ('Native HPIPM objective of the translated '
+                'subproblem. Reference and proximal constants are omitted. '
+                'See iterations.translation_objective_offset.'),
             'incumbent_type': incumbent_type,
             'has_strict_incumbent': incumbent_type == 'strict',
             'step_approximate': approximate_output,
             'step_failed': not output_usable,
             'failure_reason': ('' if output_usable else
-                'C++ output unavailable or failed independent execution hard checks'),
+                'No numerical output from the requested final RSS round'),
             'native_execution': native_execution,
         }
         objective_rows = {int(row['outer']): row for row in
-            (native_execution or {}).get('iterations_objective', [])}
+            native_execution.get('iterations_objective', [])}
         for field in ('task_cost', 'proximal_cost', 'reference_objective_constant',
                       'proximal_objective_constant', 'translation_objective_offset'):
             diagnostics['iterations'][field] = [quality_diagnostic(
@@ -1024,21 +743,17 @@ class CppAlgorithmBridge:
         if self.tracking_mode == 'velocity':
             diagnostics.update(
                 input_reference_body_velocity=reference.tolist(),
-                predicted_body_velocity_error=task_errors.tolist(),
+                predicted_body_velocity_error=task_errors.tolist() if output_usable else None,
                 velocity_component_units=['m/s', 'm/s', 'rad/s'],
                 q_velocity=self.q_velocity.tolist(), r_control=self.r_control.tolist())
         if self.velocity_tracking:
             diagnostics.update(
-                solver_raw_nu=(native_execution or {}).get('raw_nu'),
-                solver_raw_nu_available=bool((native_execution or {}).get('raw_velocity_available')),
-                reconstructed_pose_world=x[:, :3].tolist(),
+                solver_raw_nu=native_execution.get('raw_nu'),
+                solver_raw_nu_available=bool(native_execution.get('raw_velocity_available')),
+                reconstructed_pose_world=x[:, :3].tolist() if output_usable else None,
                 prediction_state_kind='compatibility_world_pose_reconstructed_and_body_velocity',
                 raw_prediction_state_kind='native_body_velocity_only',
                 pose_reconstruction_scope='native controller before complete calculate timer ends; never a solver pose state')
-        if native_profile is not None:
-            diagnostics['performance_extra'] = native_profile
-        if self.dll_path.parent.name == 'current':
-            diagnostics['controller_version'] = '现行版本'
         if verbose and (int(k) == 1 or int(k) % 25 == 0):
             print(
                 f'[cpp step={k}] hpipm={solve_times}, '

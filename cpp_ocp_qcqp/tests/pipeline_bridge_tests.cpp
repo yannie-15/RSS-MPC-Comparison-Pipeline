@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <string>
 
 namespace {
 
@@ -47,41 +49,50 @@ int validateResult(
     int active_iterations,
     int error_base)
 {
-    bool stopped = false;
-    int attempted = 0;
+    bool all_succeeded = true;
     for (int iteration = 0;
          iteration < RSS_CPP_MAX_OUTER_ITERATIONS;
          ++iteration) {
         const RssCppIterationDiagnostics& diagnostic =
             result.diagnostic[iteration];
-        if (iteration < active_iterations && !stopped) {
-            ++attempted;
+        if (iteration < active_iterations) {
             if (diagnostic.status < 0 ||
-                (diagnostic.accepted && diagnostic.status != 0) ||
+                diagnostic.accepted != 1 ||
                 diagnostic.solution_finite != 1 ||
                 diagnostic.solve_time_seconds < 0.0) {
                 return error_base + 1 + iteration;
             }
-            stopped = diagnostic.accepted == 0;
+            all_succeeded = all_succeeded && diagnostic.status == 0;
         } else if (diagnostic.status != -1 || diagnostic.accepted != 0 ||
                    diagnostic.solution_finite != 0) {
             return error_base + 4 + iteration;
         }
     }
-    if (result.all_iterations_solved != (!stopped && attempted == active_iterations))
+    if (result.all_iterations_solved != all_succeeded)
         return error_base;
     return 0;
 }
 
-bool hasCheckedOptimizedExecution(void* handle)
+bool hasLastRoundPolicy(const char* text)
+{
+    return text && std::strstr(text, "\"execution_policy\":\"last_round\"") &&
+        std::strstr(text, "\"execution_checks_performed\":false");
+}
+
+bool hasLastRoundOutput(void* handle, const RssCppResult& result, int rounds)
 {
     const char* text = rss_cpp_execution_info_json(handle);
-    return text && std::strstr(text, "\"usable\":true") &&
-        std::strstr(text, "\"checks_passed\":true") &&
-        std::strstr(text, "\"data_finite\":true") &&
-        std::strstr(text, "\"model_feasible\":true") &&
-        std::strstr(text, "\"actuator_feasible\":true") &&
-        (std::strstr(text, "\"kind\":1,") || std::strstr(text, "\"kind\":2,"));
+    const int status = result.diagnostic[rounds - 1].status;
+    const auto last = "\"status\":" + std::to_string(status) +
+        ",\"outer\":" + std::to_string(rounds) +
+        ",\"attempt\":" + std::to_string(rounds - 1);
+    return hasLastRoundPolicy(text) && std::strstr(text, "\"usable\":true") &&
+        std::strstr(text, "\"checks_passed\":null") &&
+        std::strstr(text, "\"model_feasible\":null") &&
+        std::strstr(text, "\"actuator_feasible\":null") &&
+        std::strstr(text, last.c_str()) &&
+        std::strstr(text, status == 0 ? "\"kind\":1," : "\"kind\":2,") &&
+        std::strstr(text, status == 0 ? "\"approximate_used\":false" : "\"approximate_used\":true");
 }
 
 int runBridgeTest()
@@ -90,7 +101,8 @@ int runBridgeTest()
         rss_cpp_result_size() != sizeof(RssCppResult) ||
         rss_cpp_result_v2_size() != sizeof(RssCppResultV2) ||
         rss_cpp_horizon() != RSS_CPP_HORIZON ||
-        rss_cpp_wheel_count() != RSS_CPP_WHEEL_COUNT) {
+        rss_cpp_wheel_count() != RSS_CPP_WHEEL_COUNT ||
+        !hasLastRoundPolicy(rss_cpp_abi_info_json())) {
         return 1;
     }
 
@@ -139,12 +151,23 @@ int runBridgeTest()
     RssCppResult result{};
     const int solve_status = rss_cpp_solve(
         handle, current, reference, body_velocity, &result);
-    const bool executable = hasCheckedOptimizedExecution(handle);
+    const bool has_output = hasLastRoundOutput(handle, result, RSS_CPP_DEFAULT_OUTER_ITERATIONS);
+    RssCppResult rejected{};
+    const double invalid_velocity[3]{std::numeric_limits<double>::quiet_NaN(), 0., 0.};
+    const bool rejected_input =
+        rss_cpp_solve(handle, current, reference, invalid_velocity, &rejected) < 0 &&
+        std::strstr(rss_cpp_execution_info_json(handle), "\"usable\":false");
+    const bool recovered = rss_cpp_solve(handle, current, reference, body_velocity, &rejected) == 0 &&
+                           hasLastRoundOutput(handle, rejected, RSS_CPP_DEFAULT_OUTER_ITERATIONS);
+    const bool rejected_mode =
+        rss_cpp_solve_velocity(handle, current, reference, body_velocity, &rejected) < 0 &&
+        std::strstr(rss_cpp_execution_info_json(handle), "\"usable\":false");
     rss_cpp_destroy(handle);
+    if (!rejected_input || !recovered || !rejected_mode) return 57;
     if (solve_status != 0) {
         return 3;
     }
-    if (!executable) return 55;
+    if (!has_output) return 55;
     const int two_iteration_status = validateResult(
         result, RSS_CPP_DEFAULT_OUTER_ITERATIONS, 4);
     if (two_iteration_status != 0) {
@@ -202,12 +225,12 @@ int runBridgeTest()
     RssCppResult legacy_result{};
     const int legacy_solve_status = rss_cpp_solve(
         handle, current, reference, body_velocity, &legacy_result);
-    const bool legacy_executable = hasCheckedOptimizedExecution(handle);
+    const bool legacy_output = hasLastRoundOutput(handle, legacy_result, RSS_CPP_MAX_OUTER_ITERATIONS);
     rss_cpp_destroy(handle);
     if (legacy_solve_status != 0) {
         return 32;
     }
-    if (!legacy_executable) return 56;
+    if (!legacy_output) return 56;
     const int legacy_result_status = validateResult(
         legacy_result, RSS_CPP_MAX_OUTER_ITERATIONS, 33);
     if (legacy_result_status != 0) {
@@ -219,7 +242,32 @@ int runBridgeTest()
             &config, RSS_CPP_MAX_OUTER_ITERATIONS + 1) != nullptr) {
         return 40;
     }
-    return 0;
+    const double invalid_Qv[9]{1., 2., 0., 2., 1., 0., 0., 0., 1.};
+    if (rss_cpp_create_with_tracking_mode(&config, 2, "speed_abs", "velocity", invalid_Qv) != nullptr ||
+        !std::strlen(rss_cpp_last_error())) return 58;
+
+    // Stress the iteration budget without overriding the native SPEED_ABS defaults.
+    // Even after a finite non-SUCCESS first round, round two must run.
+    handle = rss_cpp_create_with_tracking_mode(&config, 2, "speed_abs", "velocity", nullptr);
+    if (!handle) return 59;
+    double velocity_reference[(RSS_CPP_HORIZON + 1) * 3]{};
+    for (int stage = 0; stage <= RSS_CPP_HORIZON; ++stage)
+        velocity_reference[3 * stage] = 1000.;
+    RssCppResultV2 velocity_result{};
+    velocity_result.abi_version = 2;
+    velocity_result.struct_size = sizeof(velocity_result);
+    const auto& output = velocity_result.compatibility;
+    const bool last_round = rss_cpp_solve_velocity_v2(
+        handle, current, velocity_reference, body_velocity, &velocity_result) == 0 &&
+        velocity_result.native_state_dimension == 3 && velocity_result.raw_velocity_available &&
+        hasLastRoundOutput(handle, output, 2);
+    rss_cpp_destroy(handle);
+    if (!last_round) return 60;
+    for (int stage = 0; stage <= RSS_CPP_HORIZON; ++stage)
+        for (int j = 0; j < 3; ++j)
+            if (velocity_result.solver_raw_nu[3 * stage + j] != output.x[6 * stage + 3 + j])
+                return 61;
+    return validateResult(output, 2, 62);
 }
 
 }  // namespace

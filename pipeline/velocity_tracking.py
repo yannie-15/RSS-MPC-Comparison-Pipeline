@@ -69,7 +69,7 @@ def validate_velocity_reference(trajectory, params):
 
 
 def add_velocity_metrics(metrics, result, params):
-    """Replace legacy pose-task metrics; retain shared constraint/timing data."""
+    """Compute velocity-task metrics alongside shared timing and offline statistics."""
     for key in ('rmse', 'maxPositionError', 'meanPositionError', 'finalPositionError',
                 'rmseOrientation', 'maxOrientationError', 'pathLength',
                 'J_position', 'J_heading', 'J_control_legacy_outgoing',
@@ -137,18 +137,17 @@ def plot_velocity_results(result, params, out_dir, metrics=None):
     axes[0, 0].legend(); axes[-1, 0].set_xlabel('Time (s)'); axes[-1, 1].set_xlabel('Time (s)')
     fig.tight_layout(); f = out_dir/'body_velocity_tracking.png'; fig.savefig(f, dpi=150); plt.close(fig); files.append(f)
     fig, axes = plt.subplots(3, 1, figsize=(9, 7))
-    checks = [d.get('independent_execution_check', {}).get('passed', {}) for d in result.stepDiagnostics]
-    # Include rejected/unavailable attempts; do not hide a failed final call.
-    td = np.arange(len(checks))*result.dt
-    for name in ('finite', 'initial_conditions', 'local_prediction_equations',
-                 'original_wheel_speed', 'original_steering_cone', 'next_wheel_speed', 'next_steering_rate'):
-        axes[0].step(td, [float(c.get(name, False)) for c in checks], where='post', label=name)
-    axes[0].set_ylabel('Independent check pass'); axes[0].legend(fontsize=7, ncol=3)
-    axes[1].plot(t, result.wheelViolPerStep, label='Wheel excess (m/s)')
-    axes[1].plot(t, result.coneViolPerStep, label='Cone excess ((m/s)^2)')
-    axes[1].legend(fontsize=8); axes[1].set_ylabel('Separate quantities')
-    axes[2].plot(t, result.algorithmStepTimes*1000, label='Native algorithm time (ms)')
-    axes[2].legend(); axes[2].set_xlabel('Time (s)')
+    axes[0].plot(t, result.wheelViolPerStep)
+    axes[0].set_ylabel('Wheel excess (m/s)')
+    axes[0].set_title('Offline trajectory measurements')
+    axes[1].plot(t, result.coneViolPerStep)
+    axes[1].set_ylabel('Cone excess (m²/s²)')
+    # Show the final attempted call even if no control was returned.
+    times = np.asarray([d.get('algorithm_step_time_s', np.nan)
+                        for d in result.stepDiagnostics])
+    axes[2].plot(np.arange(1, len(times)+1)*result.dt, times*1000)
+    axes[2].set_ylabel('Native time (ms)')
+    axes[2].set_xlabel('Time (s)')
     for ax in axes: ax.grid(True)
     fig.tight_layout(); f = out_dir/'checks_and_timing.png'; fig.savefig(f, dpi=150); plt.close(fig); files.append(f)
     return files

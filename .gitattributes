@@ -1,2 +1,2 @@
-# Frozen dependency hashes refer to the exact distributed bytes.
-/cpp_ocp_qcqp/deps/** -text
+# Preserve the bytes covered by the dependency manifest.
+/cpp_ocp_qcqp/HPIPM-patched/** -text

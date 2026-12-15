@@ -15,6 +15,8 @@
 namespace {
 
 thread_local std::string g_last_error;
+constexpr char kExecutionPolicyJson[] =
+    "\"execution_policy\":\"last_round\",\"execution_checks_performed\":false";
 
 bool finiteArray(const double* values, std::size_t count)
 {
@@ -62,12 +64,8 @@ rss::RobotConfig<RSS_CPP_WHEEL_COUNT> makeConfig(
 }
 
 struct BridgeHandle {
-    BridgeHandle(const RssCppConfig& input, int outer_iterations_input,
-                 enum hpipm_mode mode, rss::TrackingMode tracking_mode,
-                 const double* velocity_q)
-        : config(makeConfig(input, mode, tracking_mode, velocity_q)),
-          planner(config),
-          outer_iterations(outer_iterations_input)
+    BridgeHandle(const rss::RobotConfig<RSS_CPP_WHEEL_COUNT>& input, int rounds)
+        : config(input), planner(config), outer_iterations(rounds)
     {
     }
 
@@ -120,8 +118,13 @@ void* createBridge(
         g_last_error = "velocity_q contains non-finite values";
         return nullptr;
     }
+    const auto native = makeConfig(*config, mode, tracking_mode, velocity_q);
+    if (!rss::detail::validTrackingConfig(native)) {
+        g_last_error = "velocity objective weights must be finite, symmetric and positive semidefinite";
+        return nullptr;
+    }
     try {
-        return new BridgeHandle(*config, outer_iterations, mode, tracking_mode, velocity_q);
+        return new BridgeHandle(native, outer_iterations);
     } catch (const std::exception& error) {
         g_last_error = error.what();
     } catch (...) {
@@ -145,7 +148,8 @@ const char* rss_cpp_abi_info_json(void)
         << ",\"config_size\":" << sizeof(RssCppConfig)
         << ",\"result_size\":" << sizeof(RssCppResult)
         << ",\"result_v2_size\":" << sizeof(RssCppResultV2)
-        << ",\"result_v2_abi_version\":2,\"default_hpipm_mode\":\"speed_abs\"}";
+        << ",\"result_v2_abi_version\":2,\"default_hpipm_mode\":\"speed_abs\","
+        << kExecutionPolicyJson << '}';
     text = out.str();
     return text.c_str();
 }
@@ -303,10 +307,17 @@ void rss_cpp_destroy(void* handle)
     delete static_cast<BridgeHandle*>(handle);
 }
 
+static int32_t rejectStep(void* handle, const char* message)
+{
+    if (handle) static_cast<BridgeHandle*>(handle)->planner.invalidateStep();
+    g_last_error = message;
+    return -1;
+}
+
 static int32_t solveBridge(
     void* handle,
     const double* current_pose_world,
-    const double* reference_pose_world,
+    const double* reference_data,
     const double* current_body_velocity,
     RssCppResult* result,
     bool velocity_tracking)
@@ -314,10 +325,9 @@ static int32_t solveBridge(
     g_last_error.clear();
     if (handle == nullptr || result == nullptr ||
         !finiteArray(current_pose_world, 3) ||
-        !finiteArray(reference_pose_world, (RSS_CPP_HORIZON + 1) * 3) ||
+        !finiteArray(reference_data, (RSS_CPP_HORIZON + 1) * 3) ||
         !finiteArray(current_body_velocity, 3)) {
-        g_last_error = "solve received a null pointer or non-finite input";
-        return -1;
+        return rejectStep(handle, "solve received a null pointer or non-finite input");
     }
 
     double current[3]{};
@@ -329,22 +339,17 @@ static int32_t solveBridge(
     }
     for (int stage = 0; stage <= RSS_CPP_HORIZON; ++stage) {
         for (int component = 0; component < 3; ++component) {
-            reference[stage][component] =
-                reference_pose_world[3 * stage + component];
+            reference[stage][component] = reference_data[3 * stage + component];
         }
     }
 
     try {
         BridgeHandle& bridge = *static_cast<BridgeHandle*>(handle);
         if ((bridge.config.tracking_mode == rss::TrackingMode::Velocity) != velocity_tracking) {
-            g_last_error = "reference API does not match handle tracking_mode";
-            return -1;
+            return rejectStep(handle, "reference API does not match handle tracking_mode");
         }
         const auto calculate_start = std::chrono::steady_clock::now();
-        if (velocity_tracking)
-            bridge.planner.calculateVelocity(current, reference, velocity, bridge.outer_iterations);
-        else
-            bridge.planner.calculate(current, reference, velocity, bridge.outer_iterations);
+        bridge.planner.calculate(current, reference, velocity, bridge.outer_iterations);
         const auto calculate_end = std::chrono::steady_clock::now();
 
         const double (*u)[3] = bridge.planner.controlSequence();
@@ -394,6 +399,7 @@ static int32_t solveBridge(
     } catch (...) {
         g_last_error = "unknown exception while solving";
     }
+    static_cast<BridgeHandle*>(handle)->planner.invalidateStep();
     return -2;
 }
 
@@ -418,7 +424,7 @@ int32_t rss_cpp_solve_velocity_v2(void* handle, const double* current_pose_world
     RssCppResultV2* result)
 {
     if (result == nullptr || result->abi_version != 2 || result->struct_size != sizeof(RssCppResultV2)) {
-        g_last_error = "v2 result requires abi_version=2 and matching struct_size"; return -1;
+        return rejectStep(handle, "v2 result requires abi_version=2 and matching struct_size");
     }
     const int32_t status = solveBridge(handle, current_pose_world, reference_body_velocity,
         current_body_velocity, &result->compatibility, true);
@@ -468,20 +474,30 @@ const char* rss_cpp_last_error(void)
 
 const char* rss_cpp_execution_info_json(void* handle)
 {
-    if (handle == nullptr) return "{\"usable\":false,\"kind\":0}";
+    thread_local std::string text;
+    std::ostringstream out;
+    out << std::setprecision(17) << std::boolalpha
+        << "{\"schema_version\":3," << kExecutionPolicyJson
+        << ",\"checks_passed\":null,\"data_finite\":null"
+           ",\"model_feasible\":null,\"actuator_feasible\":null"
+           ",\"dynamics_residual\":null,\"wheel_violation\":null"
+           ",\"cone_violation\":null,\"max_first_steering_rate\":null";
+    if (handle == nullptr) {
+        out << ",\"usable\":false,\"kind\":0}";
+        text = out.str();
+        return text.c_str();
+    }
     const auto& planner = static_cast<BridgeHandle*>(handle)->planner;
     const bool reduced = planner.nativeStateDimension() == 3;
     const auto& selected = planner.executionDiagnostics();
-    const auto& check = selected.checks;
-    thread_local std::string text;
-    std::ostringstream out;
-    out << std::setprecision(17) << std::boolalpha;
+    const auto diagnostics = planner.diagnostics();
+    const auto* last = selected.outer > 0 ? &diagnostics[selected.outer - 1] : nullptr;
+    const double missing = std::numeric_limits<double>::quiet_NaN();
     const auto number = [&](const char* name, double value) {
         out << ",\"" << name << "\":";
         if (std::isfinite(value)) out << value; else out << "null";
     };
-    out << "{\"schema_version\":" << (reduced ? 2 : 1)
-        << ",\"native_state_dimension\":" << planner.nativeStateDimension()
+    out << ",\"native_state_dimension\":" << planner.nativeStateDimension()
         << ",\"compatibility_state_dimension\":6,\"pose_reconstructed\":" << reduced
         << ",\"raw_velocity_available\":" << planner.executionRawVelocityAvailable()
         << ",\"usable\":" << selected.usable
@@ -490,22 +506,8 @@ const char* rss_cpp_execution_info_json(void* handle)
         << ",\"status\":" << selected.status
         << ",\"outer\":" << selected.outer
         << ",\"attempt\":" << selected.attempt
-        << ",\"checks_passed\":" << check.passed
-        << ",\"data_finite\":" << check.finite
-        << ",\"model_feasible\":" << check.model_feasible
-        << ",\"convex_finite\":" << check.convex_finite
-        << ",\"convex_feasible\":" << check.convex_feasible
-        << ",\"actuator_feasible\":" << check.actuator_feasible
-        << ",\"anchor_feasible\":" << check.anchor_feasible
-        << ",\"anchor_eligible\":" << (selected.status == 0 && check.anchor_feasible)
-        << ",\"execution_requires_convex_check\":false";
-    number("true_cost", check.true_cost);
-    number("dynamics_residual", check.dynamics_residual);
-    number("wheel_violation", check.wheel_violation);
-    number("cone_violation", check.cone_violation);
-    number("convex_steering_violation", check.convex_steering_violation);
-    number("convex_wheel_violation", check.convex_wheel_violation);
-    number("max_first_steering_rate", check.max_first_steering_rate);
+        << ",\"anchor_eligible\":" << (last && last->accepted);
+    number("true_cost", last ? last->task_cost : missing);
     number("solver_objective", selected.solver_objective);
     out << ",\"solver_residuals\":[";
     for (int j = 0; j < 4; ++j) {
@@ -522,18 +524,11 @@ const char* rss_cpp_execution_info_json(void* handle)
     out << ",\"tracking_mode\":\""
         << (config.tracking_mode == rss::TrackingMode::Velocity ? "velocity" : "position")
         << "\",\"state_model\":\"" << (reduced ? "body_velocity3" : "pose_error_velocity6")
-        << "\",\"solver_objective_convention\":\"native HPIPM objective of translated subproblem; reference and proximal constants omitted; translation offset recorded in performance_extra\"";
-    double proximal_penalty = 0.0;
-    const auto u = planner.controlSequence();
-    for (int k = 0; k < RSS_CPP_HORIZON; ++k)
-        for (int j = 0; j < 3; ++j) {
-            const double difference = u[k][j] - anchor[k][j];
-            proximal_penalty += config.proximal_weight * difference * difference;
-        }
-    number("selected_anchor_regularization", proximal_penalty);
+        << "\",\"solver_objective_convention\":\"Native HPIPM objective of the translated subproblem. "
+           "Reference and proximal constants are omitted. See iterations_objective[].translation_objective_offset.\"";
+    number("selected_anchor_regularization", last ? last->proximal_cost : missing);
     number("reference_objective_constant", planner.referenceObjectiveConstant());
     out << ",\"iterations_objective\":[";
-    const auto diagnostics = planner.diagnostics();
     for (int iteration = 0; iteration < RSS_CPP_MAX_OUTER_ITERATIONS; ++iteration) {
         if (iteration) out << ',';
         const auto& diagnostic = diagnostics[iteration];
@@ -580,112 +575,5 @@ const char* rss_cpp_execution_info_json(void* handle)
     text = out.str();
     return text.c_str();
 }
-
-#ifndef RSS_PERF_PRODUCTION_BRIDGE
-// The optional diagnostics exports preserve the established experiment reader
-// interface without changing any of the public result/configuration structs.
-RSS_CPP_API std::size_t rss_perf_profile_size(void)
-{
-    return sizeof(RssPerfProfile);
-}
-
-RSS_CPP_API std::int32_t rss_perf_get_profile(RssPerfProfile* output)
-{
-    if (output == nullptr) {
-        return -1;
-    }
-    *output = rss_perf::profile;
-    return 0;
-}
-
-RSS_CPP_API const char* rss_perf_get_profile_json(void)
-{
-    thread_local std::string text;
-    const auto& p = rss_perf::profile;
-    std::ostringstream out;
-    out << std::setprecision(17) << "{\"profile\":{";
-#define RSS_PROFILE_FIELD(name) out << "\"" #name "\":" << p.name << ","
-    RSS_PROFILE_FIELD(prepare_s); RSS_PROFILE_FIELD(model_update_s);
-    RSS_PROFILE_FIELD(solution_reset_s); RSS_PROFILE_FIELD(solve_s);
-    RSS_PROFILE_FIELD(result_extract_s); RSS_PROFILE_FIELD(statistics_s);
-    RSS_PROFILE_FIELD(prepare_calls); RSS_PROFILE_FIELD(outer_calls);
-    RSS_PROFILE_FIELD(solve_calls); RSS_PROFILE_FIELD(inner_iterations);
-    RSS_PROFILE_FIELD(lq_factorizations); RSS_PROFILE_FIELD(cholesky_factorizations);
-    RSS_PROFILE_FIELD(predictor_refinements); RSS_PROFILE_FIELD(corrector_refinements);
-    RSS_PROFILE_FIELD(stat_columns);
-#undef RSS_PROFILE_FIELD
-    out << "\"last_status\":" << p.last_status << "},\"attempts\":[";
-    for (int index = 0; index < rss_perf::attempt_count; ++index) {
-        if (index > 0) {
-            out << ',';
-        }
-        const auto& attempt = rss_perf::attempts[index];
-        out << "{\"outer\":" << attempt.outer
-            << ",\"horizon\":" << attempt.horizon
-            << ",\"wheel_count\":" << attempt.wheel_count
-            << ",\"native_state_dimension\":" << attempt.solver_state_dimension
-            << ",\"pose_reconstructed\":" << (attempt.pose_reconstructed ? "true" : "false")
-            << ",\"status\":" << attempt.status
-            << ",\"iterations\":" << attempt.iterations
-            << ",\"accepted\":" << attempt.accepted
-            << ",\"approximate_usable\":" << attempt.approximate_usable
-            << ",\"solve_s\":" << attempt.solve_s;
-
-        if (attempt.first_step_recorded) {
-            out << ",\"first_step_redundant_linear_steering\":{\"strategy\":\"F\",\"ng0\":" << attempt.first_step_ng
-                << ",\"C\":\"zero " << attempt.first_step_ng << "x" << attempt.solver_state_dimension << "\",\"lower_masks\":\"all zero\",\"upper_units\":\"dimensionless\",\"tiny_speed_m_per_s\":1e-12,\"tiny_rule\":\"disable only redundant row; original RSS and robot hard checks remain mandatory\",\"original_quadratic_rows_retained\":true,\"rows\":[";
-            for (int row = 0; row < attempt.first_step_ng; ++row) {
-                if (row) out << ',';
-                out << "{\"wheel\":" << row/2 << ",\"side\":" << row%2 << ",\"upper\":" << attempt.first_step_upper[row]
-                    << ",\"upper_mask\":" << attempt.first_step_mask[row] << ",\"D\":[";
-                for (int col = 0; col < 3; ++col) { if (col) out << ','; out << attempt.first_step_D[row][col]; }
-                out << "]}";
-            }
-            out << "],\"current_wheel_vectors\":[";
-            for (int wheel = 0; wheel < attempt.wheel_count; ++wheel) { if (wheel) out << ','; out << '[' << attempt.first_step_wheel[wheel][0] << ',' << attempt.first_step_wheel[wheel][1] << ']'; }
-            out << "],\"speed_squared_m2_per_s2\":[";
-            for (int wheel = 0; wheel < attempt.wheel_count; ++wheel) { if (wheel) out << ','; out << attempt.first_step_speed_squared[wheel]; }
-            out << "]}";
-        }
-
-
-        if(attempt.translation_recorded){
-            out<<",\"variable_translation\":{\"strategy\":\"Z\",\"identity\":\"z=w+zero_hold_rollout\",\"warm_start_setter_used\":false,\"objective_constant_offset\":"<<attempt.translation_objective_offset<<",\"translated_dynamics_bias_max\":"<<attempt.translated_dynamics_bias_max<<",\"coefficient_hash_algorithm\":\"FNV1a64 over IEEE754 bytes\",\"coefficient_hash_before\":\""<<attempt.translation_before<<"\",\"coefficient_hash_after\":\""<<attempt.translation_after<<"\",\"stages\":[";
-            for(int stage=0;stage<=attempt.horizon;++stage){if(stage)out<<',';out<<"{\"stage\":"<<stage;const auto vector=[&](const char* name,const double* data){out<<",\""<<name<<"\":[";for(int j=0;j<attempt.translation_n[stage];++j){if(j)out<<',';if(std::isfinite(data[j]))out<<data[j];else out<<"null";}out<<']';};vector("shift",attempt.translation_shift[stage].data());vector("native_w",attempt.translation_native_w[stage].data());out<<'}';}out<<"]}";
-        }
-
-        if (attempt.raw_recorded || attempt.raw_velocity_recorded) {
-            out << ",\"raw_candidate\":{\"finite\":"
-                << (attempt.raw_finite ? "true" : "false")
-                << ",\"native_state_dimension\":" << attempt.solver_state_dimension;
-            const auto matrix = [&](const char* name, const auto& values, int rows, int columns) {
-                out << ",\"" << name << "\":[";
-                for (int row = 0; row < rows; ++row) {
-                    if (row) out << ',';
-                    out << '[';
-                    for (int column = 0; column < columns; ++column) {
-                        if (column) out << ',';
-                        const double value = values[row][column];
-                        if (std::isfinite(value)) out << value; else out << "null";
-                    }
-                    out << ']';
-                }
-                out << ']';
-            };
-            matrix("u", attempt.raw_u, attempt.horizon, 3);
-            if (attempt.solver_state_dimension == 3 && attempt.raw_velocity_recorded)
-                matrix("nu", attempt.raw_velocity, attempt.horizon + 1, 3);
-            else if (attempt.raw_recorded)
-                matrix("x", attempt.raw_x, attempt.horizon + 1, 6);
-            matrix("anchor", attempt.raw_anchor, attempt.horizon, 3);
-            out << '}';
-        }
-        out << '}';
-    }
-    out << "]}";
-    text = out.str();
-    return text.c_str();
-}
-#endif
 
 }  // extern "C"

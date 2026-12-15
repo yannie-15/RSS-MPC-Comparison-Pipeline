@@ -1,16 +1,4 @@
-"""原始动力学 (仿真器使用, 非算法内部的展开/线性化误差动力学).
-
-逐行对应 MATLAB 版:
-    propagate_state       <- core/propagateState.m
-    compute_wheel_outputs <- core/computeWheelOutputs.m (轮子正运动学)
-
-状态: xi = [x; y; psi] (世界系位姿)
-车体速度: nu = [vx; vy; omega] (车体系)
-世界速度: xdot = R(psi) * nu
-
-高保真积分: propagate_state_ode45 (scipy RK45, --integrator ode45 模式;
-    实现全部在本模块内, 不新增文件, 无 MATLAB 依赖)
-"""
+"""世界坐标系位姿积分、体速度旋转与车轮正运动学。"""
 
 import numpy as np
 
@@ -26,7 +14,7 @@ def rotation_matrix(psi: float) -> np.ndarray:
 
 
 def propagate_state(state: np.ndarray, world_velocity: np.ndarray, dt: float) -> np.ndarray:
-    """原始动力学积分 (core/propagateState.m 等价).
+    """显式 Euler 积分。
 
     x_{k+1} = x_k + v_world_x * dt
     y_{k+1} = y_k + v_world_y * dt
@@ -39,15 +27,6 @@ def propagate_state(state: np.ndarray, world_velocity: np.ndarray, dt: float) ->
     next_state[2] = state[2] + world_velocity[2] * dt
     return next_state
 
-
-
-# ================= ode45 高保真积分 (plant 侧可选模式) =================
-# --integrator ode45 时, 闭环状态推进改用本节 propagate_state_ode45:
-# scipy RK45 (自适应 Dormand-Prince 4(5), 与 MATLAB ode45 同族) 单步
-# 积分论文式 (1) 连续动力学 dxi/dt = R(psi)*nu (步内 nu 零阶保持).
-# 纯 Python 实现 (无 MATLAB Engine 依赖, 无 30s 启动), 容差与原
-# MATLAB 版一致 (rtol=1e-9 / atol=1e-12), 数值结果等价. 默认 euler
-# 模式完全不触发本节 (延迟 import, 无 scipy 依赖).
 
 
 def propagate_state_ode45(state: np.ndarray, body_velocity: np.ndarray,
@@ -88,7 +67,7 @@ def wheel_matrices(wheel_pos: np.ndarray) -> list:
 
 
 def compute_wheel_outputs(body_velocity: np.ndarray, wheel_pos: np.ndarray):
-    """轮子正运动学 (core/computeWheelOutputs.m 等价).
+    """轮子正运动学。
 
     输入: body_velocity (3,) 车体系速度; wheel_pos (N,2)
     输出: wheel_speed (N,) 各轮线速度; wheel_angle (N,) 各轮转向角 phi = atan2(vy, vx)

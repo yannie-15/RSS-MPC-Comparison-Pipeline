@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace {
 
@@ -374,6 +375,68 @@ void runStationaryProblem()
     }
 }
 
+void runPlannerReuse(rss::TrackingMode task, hpipm_mode mode)
+{
+    constexpr int K = 20;
+    rss::RobotConfig<kRectangularN> config{};
+    setTestConfig(config, kRectangularWheelPositionsM);
+    config.tracking_mode = task;
+    config.solver_mode = mode;
+    rss::Planner<K, kRectangularN> planner(config);
+    const double pose[3]{};
+    const double moving[3]{0.5, 0., 0.};
+    double reference[K + 1][3]{};
+    for (int k = 0; k <= K; ++k)
+        reference[k][0] = task == rss::TrackingMode::Position ? 0.75 * config.control_period_s * k : 0.75;
+    static_assert(std::is_void_v<decltype(planner.calculate(pose, reference, moving))>);
+    static_assert(std::is_member_function_pointer_v<decltype(&rss::Planner<K, kRectangularN>::calculate)>);
+
+    const auto step = [&](const double (&velocity)[3], int rounds) {
+        planner.calculate(pose, reference, velocity, rounds);
+        for (int i = rounds; i < planner.maximumOuterIterations(); ++i) {
+            const auto& d = planner.diagnostics()[i];
+            if (d.status != -1 || d.iterations || d.accepted || d.solution_finite)
+                recordFailure(821);
+        }
+        for (int j = 0; j < 3; ++j) {
+            const double next = planner.velocity()[j];
+            if (!std::isfinite(next) ||
+                next != velocity[j] + planner.controlSequence()[0][j])
+                recordFailure(822);
+        }
+    };
+    const auto checkMoving = [&](int rounds) {
+        step(moving, rounds);
+        const auto& e = planner.executionDiagnostics();
+        if (!planner.allIterationsSolved() || !e.usable ||
+            e.outer != rounds || e.attempt != rounds - 1 || !planner.executionRawVelocityAvailable())
+            recordFailure(823);
+        for (int i = 0; i < rounds; ++i)
+            if (planner.diagnostics()[i].status != SUCCESS || !planner.diagnostics()[i].accepted)
+                recordFailure(824);
+        const double* v = planner.velocity();
+        for (const auto& wheel : config.wheel_positions_m) {
+            const double x = v[0] - wheel[1] * v[2], y = v[1] + wheel[0] * v[2];
+            const double rate = std::abs(std::atan2(y, x)) / config.control_period_s;
+            if (std::hypot(x, y) > config.max_wheel_speed_mps * (1. + 1e-6) ||
+                rate > config.max_wheel_steering_rate_rad_per_s * (1. + 1e-6))
+                recordFailure(825);
+        }
+    };
+    checkMoving(3);
+    checkMoving(1);
+
+    double first[K][3]{};
+    for (int k = 0; k < K; ++k)
+        std::copy_n(planner.controlSequence()[k], 3, first[k]);
+    checkMoving(2);
+    for (int k = 0; k < K; ++k)
+        for (int j = 0; j < 3; ++j)
+            if (planner.executionAnchor()[k][j] != first[k][j] ||
+                planner.executionRawVelocity()[k+1][j] != planner.stateSequence()[k+1][3+j])
+                recordFailure(827);
+}
+
 void runArbitraryWheelLayout()
 {
     constexpr int kHorizon = 3;
@@ -456,6 +519,10 @@ int main()
     runStationaryProblem<1>();
     runStationaryProblem<6>();
     runStationaryProblem<10>();
+    for (auto mode : {SPEED_ABS, ROBUST}) {
+        runPlannerReuse(rss::TrackingMode::Position, mode);
+        runPlannerReuse(rss::TrackingMode::Velocity, mode);
+    }
     runArbitraryWheelLayout();
     runMinimumProblem();
     return g_test_status;

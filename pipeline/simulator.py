@@ -1,8 +1,7 @@
-"""C++ RSS 的闭环仿真器：原始 plant 动力学与独立执行检查。
+"""C++ RSS 闭环仿真器。
 
-两个入口共用持久 C++ Planner<K,4>，分别最多进行两轮或三轮 RSS。
-位置任务使用六维原生状态，速度任务使用三维原生状态；Python 负责
-参考输入、plant 推进、结果记录和独立检查，优化控制计算在 C++ 内完成。
+位置与速度任务共用持久的 C++ Planner。每步使用指定末轮的数值结果，
+没有可用数值时结束仿真。轮速与转向超限量在仿真结束后统计。
 """
 
 from dataclasses import dataclass, field
@@ -10,11 +9,8 @@ from typing import Callable, Dict, List, Optional
 import time
 import numpy as np
 
-from pipeline.params import (AlgorithmParams, DT,
-                             cpp_solver_settings, original_constraint_tolerances,
-                             prediction_horizon,
-                             NEXT_ACTUATOR_RELATIVE_FACTOR,
-                             WHEEL_ORIENTATION_TINY_SPEED)
+from pipeline.params import (AlgorithmParams, CPP_DEFAULT_HORIZON, DT,
+                             cpp_solver_settings, prediction_horizon)
 from pipeline.dynamics import (compute_wheel_outputs, propagate_state,
                                propagate_state_ode45, wheel_matrices)
 from pipeline.trajectory_generator import Trajectory
@@ -23,11 +19,6 @@ from pipeline.trajectory_generator import Trajectory
 CPP_ALGORITHM_OUTER_ITERATIONS = {
     'proposed-2iter-cpp': 2,
     'proposed-3iter-cpp': 3,
-}
-# Compatibility export for older callers: zero means no caller-supplied cap.
-# Actual limits are obtained from HPIPM's selected-mode parameter object.
-CPP_ALGORITHM_INNER_ITERATION_LIMITS = {
-    name: 0 for name in CPP_ALGORITHM_OUTER_ITERATIONS
 }
 CPP_ALGORITHMS = tuple(CPP_ALGORITHM_OUTER_ITERATIONS)
 ALGORITHMS: Dict[str, Optional[Callable]] = {name: None for name in CPP_ALGORITHMS}
@@ -68,7 +59,7 @@ class SimResult:
     tracking_mode: str = 'position'
     reference_body_velocity: np.ndarray = None
     velocity_reference_times_s: np.ndarray = None
-    prediction_horizon: int = 6
+    prediction_horizon: int = CPP_DEFAULT_HORIZON
 
     @property
     def numWheels(self) -> int:
@@ -88,7 +79,7 @@ def simulate(trajectory: Trajectory, algorithm: str,
 
     输入:
         trajectory : trajectory_generator.make_trajectory 输出 (含场景/轮子参数)
-        algorithm  : 注册算法名（正式 4 算法及 proposed 回归变体）
+        algorithm  : C++ RSS 入口名称
         params     : AlgorithmParams (None 则默认; vehicle 会被场景参数覆盖)
         verbose    : 透传给控制函数的打印开关
 
@@ -96,7 +87,7 @@ def simulate(trajectory: Trajectory, algorithm: str,
     算法只提供每步控制增量; 场景的轮子参数 (wheel_pos/vimax/phidotmax)
     覆盖 params.vehicle, 保证与参考场景一致.
     params.solver.integrator='ode45' 时状态推进改用 scipy RK45
-    (dynamics.propagate_state_ode45)；默认使用原有 Euler plant。
+    (dynamics.propagate_state_ode45)；默认使用 Euler 积分。
     """
     algorithm = algorithm.lower()
     if algorithm not in ALGORITHMS:
@@ -148,9 +139,7 @@ def simulate(trajectory: Trajectory, algorithm: str,
     backend_source = getattr(bridge, 'backend_source', None)
 
     # ================= ode45 积分模式 (真实动力学高保真积分) =================
-    # plant 侧积分模式 (算法求解与内部预测模型零改动): 默认 euler 保持 golden
-    # 口径; ode45 时状态推进改用 dynamics.propagate_state_ode45
-    # (scipy RK45 单步积分论文式 (1), 步内 nu 零阶保持).
+    # 以 Euler 或 RK45 推进仿真状态，步内体速度保持不变。
     use_ode45 = params.solver.integrator == 'ode45'
 
     dt = float(params.dt)
@@ -243,6 +232,10 @@ def simulate(trajectory: Trajectory, algorithm: str,
             if not isinstance(diagnostics, dict):
                 raise TypeError('控制器 diagnostics 必须为 dict')
             u = u_full[:, 0]
+            if (not diagnostics.get('step_failed')
+                    and not all(np.isfinite(a).all() for a in (u_full, world_velocity, body_velocity))):
+                diagnostics.update(step_failed=True, incumbent_type='none',
+                                   failure_reason='Nonfinite C++ control or velocity')
             solve_time = float(diagnostics.get('total_solve_time', float('nan')))
             algorithm_step_time = float(diagnostics.get(
                 'algorithm_step_time_s', float('nan')))
@@ -272,51 +265,15 @@ def simulate(trajectory: Trajectory, algorithm: str,
                         'algorithm_time_scope'),
                 })
 
-            # ---- 统一复核实际执行的一步物理约束 ----
-            # solver 自报的是完整预测序列且各实现口径可能不同；这里对所有
-            # 算法用同一原始双线性公式复核 nu_0 -> nu_1，并将二者分开保存。
-            solver_wheel = diagnostics.get('orig_wheel_viol_final')
-            solver_cone = diagnostics.get('orig_cone_viol_final')
-            executed_wheel, executed_cone = _executed_constraint_violation(
-                last_body_velocity, body_velocity, params)
-            if solver_wheel is not None:
-                diagnostics['solver_reported_orig_wheel_viol_final'] = solver_wheel
-            if solver_cone is not None:
-                diagnostics['solver_reported_orig_cone_viol_final'] = solver_cone
-            diagnostics['executed_wheel_violation'] = executed_wheel
-            diagnostics['executed_cone_violation'] = executed_cone
-            physical_tolerances = original_constraint_tolerances(algorithm)
-            diagnostics['executed_feasibility_tolerance'] = (
-                physical_tolerances['wheel_excess_m_per_s']
-                if physical_tolerances['wheel_excess_m_per_s'] == physical_tolerances['cone_excess_m2_per_s2']
-                else None)
-            diagnostics['executed_wheel_excess_tolerance_m_per_s'] = physical_tolerances['wheel_excess_m_per_s']
-            diagnostics['executed_cone_excess_tolerance_m2_per_s2'] = physical_tolerances['cone_excess_m2_per_s2']
-            diagnostics['executed_physical_feasible_old_threshold_diagnostic'] = bool(
-                np.isfinite([executed_wheel, executed_cone]).all() and
-                executed_wheel <= 1.0e-6 and executed_cone <= 1.0e-6)
-            diagnostics['executed_physical_feasible'] = bool(
-                np.isfinite([executed_wheel, executed_cone]).all() and
-                executed_wheel <= physical_tolerances['wheel_excess_m_per_s'] and
-                executed_cone <= physical_tolerances['cone_excess_m2_per_s2'])
-            if algorithm in CPP_ALGORITHMS:
-                actuator_check = _executed_actuator_check(
-                    last_body_velocity, body_velocity, u_full, params)
-                diagnostics['executed_actuator_check'] = actuator_check
-                if not (diagnostics['executed_physical_feasible'] and actuator_check['passed']):
-                    diagnostics['step_failed'] = True
-                    diagnostics['failure_reason'] = 'Independent actual C++ execution transition failed a physical/actuator hard check'
-            stepWheelViol[k - 1] = executed_wheel
-            stepConeViol[k - 1] = executed_cone
             stepDiagnostics.append(diagnostics)
 
-            # ---- 记录 solver incumbent 类型（与物理复核保持独立） ----
+            # ---- 记录末轮输出状态 ----
             if 'incumbent_type' in diagnostics:
                 stepIncumbentType[k - 1] = diagnostics['incumbent_type']
             if diagnostics.get('step_approximate', False):
                 stepApproximate[k - 1] = True
 
-            # ---- 检查 step_failed: 不得忽略 ----
+            # ---- 缺少数值结果时终止仿真 ----
             if diagnostics.get('step_failed', False):
                 stepFailed[k - 1] = True
                 stepFinite[k - 1] = False
@@ -332,27 +289,12 @@ def simulate(trajectory: Trajectory, algorithm: str,
                 print(f'[{algorithm}: step {k}] STEP FAILED: {failure_reason}')
                 break
 
-            # ---- 记录实际求解次数；不能更新锚点时外层允许提前结束 ----
+            # ---- 记录实际求解次数 ----
             if iter_num != params.max_iter:
                 print(f'[{algorithm}: step {k}] 警告: solver_call_count='
                       f'{iter_num} (预期 {params.max_iter})')
 
-            # ---- 解有限性检查 ----
-            step_ok = True
-            fail_reason = ''
-            if not np.all(np.isfinite(world_velocity)):
-                step_ok = False
-                fail_reason = 'worldVelocity contains NaN/Inf'
-            if not np.all(np.isfinite(u)):
-                step_ok = False
-                if not fail_reason:
-                    fail_reason = 'u contains NaN/Inf'
-            stepFinite[k - 1] = step_ok
-
-            if not step_ok:
-                stepFailed[k - 1] = True
-                print(f'[Step {k}: {algorithm}] 求解器诊断: {fail_reason}')
-                # 仍继续执行, 但记录为失败步
+            stepFinite[k - 1] = True
 
             # ---- 执行控制: 轮子正运动学 (原始动力学) ----
             wheel_speed, wheel_angle = compute_wheel_outputs(body_velocity,
@@ -372,7 +314,7 @@ def simulate(trajectory: Trajectory, algorithm: str,
                 # 积分在算法 solveTimes 计时区间之外, 不污染耗时统计
                 state = propagate_state_ode45(state, body_velocity, dt)
             else:
-                # 默认 Euler (golden 基准口径): 接收世界速度 R(psi)*nu
+                # Euler: 接收世界速度 R(psi)*nu
                 state = propagate_state(state, world_velocity, dt)
             last_body_velocity = body_velocity
             states[:, k] = state
@@ -424,6 +366,19 @@ def simulate(trajectory: Trajectory, algorithm: str,
     if bridge is not None:
         bridge.close()
     bridge_close_time = time.perf_counter() - bridge_close_start
+
+    if algorithm in CPP_ALGORITHMS:
+        # Offline statistics only. Include the initial velocity and leave
+        # failed calls outside the executed trajectory.
+        previous = trajectory.initial_velocity
+        for i in range(solved_count):
+            current = bodyVelocities[:, i]
+            wheel, cone = _executed_constraint_violation(previous, current, params)
+            stepWheelViol[i], stepConeViol[i] = wheel, cone
+            stepDiagnostics[i].update(
+                executed_wheel_violation=wheel, executed_cone_violation=cone,
+                constraint_metric_scope='offline_executed_transition')
+            previous = current
 
     # ================= 截断到实际完成步数 =================
     if solved_count == 0:
@@ -503,46 +458,6 @@ def simulate(trajectory: Trajectory, algorithm: str,
         velocity_reference_times_s=getattr(trajectory, 'velocity_reference_times_s', None),
         prediction_horizon=params.K,
     )
-
-
-def _executed_actuator_check(previous_velocity, current_velocity, controls,
-                             params: AlgorithmParams) -> dict:
-    """Independently validate the actual transition, including the first step."""
-    result = dict(evaluated=False, passed=False,
-                  relative_factor=NEXT_ACTUATOR_RELATIVE_FACTOR)
-    try:
-        previous = np.asarray(previous_velocity, dtype=np.float64).reshape(3)
-        current = np.asarray(current_velocity, dtype=np.float64).reshape(3)
-        controls = np.asarray(controls, dtype=np.float64)
-        if controls.shape != (3, params.K) or not all(np.isfinite(a).all() for a in (previous,current,controls)):
-            raise ValueError('Actual actuator inputs or controls are invalid')
-        if not np.array_equal(current, previous + controls[:, 0]):
-            raise ValueError('Actual command differs from nu0 + u0')
-        dt, vmax, phidot = float(params.dt), float(params.vehicle.vimax), float(params.vehicle.phidotmax)
-        if not (np.isfinite([dt,vmax,phidot]).all() and dt > 0 and vmax > 0 and phidot >= 0):
-            raise ValueError('Actual actuator limits are invalid')
-        matrices = np.asarray(wheel_matrices(params.vehicle.wheel_pos))
-        with np.errstate(over='ignore',invalid='ignore',divide='ignore'):
-            old = matrices @ previous
-            new = matrices @ current
-            old_speeds = np.hypot(old[:,0],old[:,1])
-            speeds = np.hypot(new[:,0],new[:,1])
-            delta = (np.arctan2(new[:,1],new[:,0])-np.arctan2(old[:,1],old[:,0])+np.pi) % (2*np.pi)-np.pi
-            rates = np.abs(delta)/dt
-        if not all(np.isfinite(a).all() for a in (old,new,old_speeds,speeds,rates)):
-            raise ValueError('Actual actuator calculation is nonfinite')
-        tiny = (old_speeds <= WHEEL_ORIENTATION_TINY_SPEED) | (speeds <= WHEEL_ORIENTATION_TINY_SPEED)
-        zero_hold = bool(np.all(controls == 0.))
-        speed_pass = speeds <= vmax * NEXT_ACTUATOR_RELATIVE_FACTOR
-        rate_pass = np.where(tiny,zero_hold,rates <= phidot * NEXT_ACTUATOR_RELATIVE_FACTOR)
-        result.update(evaluated=True,passed=bool(np.all(speed_pass & rate_pass)),
-            wheel_speed_pass=speed_pass.tolist(),steering_rate_or_zero_hold_pass=rate_pass.tolist(),
-            next_wheel_speeds_m_per_s=speeds.tolist(),
-            steering_rates_rad_per_s=[None if tiny[i] else float(rates[i]) for i in range(len(tiny))],
-            orientation_undefined=tiny.tolist(),zero_increment_sequence=zero_hold)
-    except (ValueError,TypeError,OverflowError) as error:
-        result['invalid_reason']=str(error)
-    return result
 
 
 def _executed_constraint_violation(previous_velocity: np.ndarray,

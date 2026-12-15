@@ -1,28 +1,20 @@
-"""评估指标计算.
+"""闭环轨迹、耗时和求解状态统计。
 
-复刻两处 MATLAB 逻辑 (合并):
-    - core/computeMetrics.m            : 跟踪精度/约束违反率/平滑度/路径信息
-    - others/paper_reproduction/run_paper_baseline_case.m 指标段:
-        RSS 式 (21) 的 J 分解 (J_position/J_heading/J_control/J),
-        warm-up 排除后的耗时统计, successRate/validStepRate,
-        约束违反量汇总 (原始双线性约束)
-
-J = sum_k [w_pos*(ex^2+ey^2) + w_psi*e_psi^2 + w_control*||u_in,k||^2]
-其中 u_in,k 是把系统带到第 k 个被评价状态的控制；首项为零，最后一次
-刚求出的 outgoing 控制不计入 100 步轨迹指标。该索引与 RSS 0121/main.m
-一致，且 J 不包含 SCP 正则项 rho*||u-u_hat||^2。
-权重取 params.weights (与 MATLAB 硬编码 [30,30,1]/0.3 一致, 因 config 默认相同).
+位置任务 J 使用 RSS 式 (21)，以每个控制前的参考误差和到达该状态的控制增量计费。
+首个增量取零。速度任务使用执行后的体速度与下一时刻速度参考。
 """
 
 from collections import Counter
 import numpy as np
 
-from pipeline.params import AlgorithmParams, CPP_ALGORITHM_NAMES, original_constraint_tolerances
+from pipeline.dynamics import compute_wheel_outputs
+from pipeline.params import (AlgorithmParams, CPP_ALGORITHM_NAMES, NEXT_ACTUATOR_RELATIVE_FACTOR,
+                             WHEEL_ORIENTATION_TINY_SPEED, original_constraint_tolerances)
 from pipeline.simulator import SimResult
 
 
 def wrap_angle(a):
-    """角度归一化到 (-pi, pi] (MATLAB mod 语义)."""
+    """角度归一化到 [-pi, pi)."""
     return np.mod(a + np.pi, 2.0 * np.pi) - np.pi
 
 
@@ -46,8 +38,6 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
     executedU = result.executedU
     solveTimes = result.solveTimes
     if result.algorithmStepTimes is None:
-        # Backward-compatible fallback for older in-memory tests only.  New
-        # pipeline artifacts always persist the dedicated unified timer.
         algorithm_step_times = np.asarray(solveTimes, dtype=np.float64)
         algorithm_time_fallback = True
     else:
@@ -85,7 +75,6 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
             'J_control': float('nan'),
             'J_control_legacy_outgoing': float('nan'),
             'J_total_legacy_outgoing': float('nan'),
-            # 过渡兼容字段；正式报告统一读取 J。
             'J_total': float('nan'), 'trajectoryCost': float('nan'),
             'successRate': 0.0, 'validStepRate': 0.0,
             'rolloutCompletionRate': 0.0, 'rolloutCompleted': False,
@@ -126,7 +115,7 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
             'windowAlgorithmTimes6': [0.0] * 6,
         })
         result.stageCosts = np.zeros(0, dtype=float)
-        _add_execution_policy_metrics(metrics, result, params)
+        _add_execution_policy_metrics(metrics, result)
         return metrics
 
     # ================= 1. 位置跟踪精度 =================
@@ -164,7 +153,7 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
 
     # ================= 4. 约束违反率 =================
     if wheelSpeeds is not None and wheelSpeeds.size > 0:
-        speed_violations = int(np.sum(wheelSpeeds > vimax * (1 + 1e-6)))
+        speed_violations = int(np.sum(wheelSpeeds > vimax * NEXT_ACTUATOR_RELATIVE_FACTOR))
         metrics['wheelSpeedViolationRatio'] = speed_violations / wheelSpeeds.size
         metrics['maxWheelSpeedViolation'] = float(
             max(0.0, np.max(wheelSpeeds) - vimax))
@@ -172,11 +161,30 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
         metrics['wheelSpeedViolationRatio'] = float('nan')
         metrics['maxWheelSpeedViolation'] = float('nan')
 
-    if wheelAngles is not None and wheelAngles.shape[1] > 1:
-        d_angles = np.diff(wheelAngles, axis=1)
+    # The first executed command follows the measured initial velocity.
+    # Include this transition in the offline C++ steering-rate statistics.
+    angles = wheelAngles
+    speeds = wheelSpeeds
+    if result.algorithm in CPP_ALGORITHM_NAMES:
+        initial = result.stepDiagnostics[0].get('input_body_velocity') if result.stepDiagnostics else None
+        metrics['offlineSteeringRateIncludesInitialVelocity'] = initial is not None
+        if initial is not None:
+            speed0, angle0 = compute_wheel_outputs(np.asarray(initial), params.vehicle.wheel_pos)
+            angles = np.column_stack((angle0, wheelAngles))
+            speeds = np.column_stack((speed0, wheelSpeeds))
+    if angles is not None and angles.shape[1] > 1:
+        d_angles = np.diff(angles, axis=1)
         d_angles = np.mod(d_angles + np.pi, 2 * np.pi) - np.pi
         phidot = d_angles / dt
-        phidot_violations = int(np.sum(np.abs(phidot) > phidotmax * (1 + 1e-6)))
+        if result.algorithm in CPP_ALGORITHM_NAMES:
+            defined = ((speeds[:, :-1] > WHEEL_ORIENTATION_TINY_SPEED)
+                       & (speeds[:, 1:] > WHEEL_ORIENTATION_TINY_SPEED))
+            metrics['undefinedWheelOrientationTransitionCount'] = int(np.sum(~defined))
+            phidot = phidot[defined]
+    else:
+        phidot = np.empty(0)
+    if phidot.size:
+        phidot_violations = int(np.sum(np.abs(phidot) > phidotmax * NEXT_ACTUATOR_RELATIVE_FACTOR))
         metrics['steeringRateViolationRatio'] = phidot_violations / phidot.size
         metrics['maxSteeringRateViolation'] = float(
             max(0.0, np.max(np.abs(phidot)) - phidotmax))
@@ -198,7 +206,7 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
     metrics['numSteps'] = num_steps
 
     # ================= 7. RSS 式 (21) 的 J 分解 =================
-    # RSS 0121/main.m 在第 k 步先评价当前状态，再求新的 outgoing 控制。
+    # 第 k 步先评价当前状态，再求新的 outgoing 控制。
     # 因此当前状态对应的 u_in 是上一 MPC 步输出：k=0 时为 0，k>0 时为
     # executedU[:, k-1]；最后一次 outgoing 控制尚未产生被评价状态，不计入 J。
     J_position = 0.0
@@ -233,7 +241,6 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
     metrics['J'] = J
     metrics['J_control_legacy_outgoing'] = J_control_legacy_outgoing
     metrics['J_total_legacy_outgoing'] = J_total_legacy_outgoing
-    # 仅为旧消费者保留；新代码、rho 研究和报告必须使用 J。
     metrics['J_total'] = J
     metrics['trajectoryCost'] = J
     # Raw per-step executed-stage cost.  Its control term is incoming u, so
@@ -252,10 +259,7 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
         item['solveTime'] for item in algorithm_window_metrics]
 
     # ================= 8. 闭环完成率 =================
-    # Historical key ``successRate`` is retained for artifact compatibility,
-    # but it means completed MPC steps / planned steps.  It is not the paper's
-    # qualitative "Feasibility" column and says nothing by itself about
-    # solver convergence or actuator-constraint satisfaction.
+    # Completion and native solver convergence are reported independently.
     completion_rate = num_steps / planned_steps if planned_steps > 0 else 0.0
     metrics['successRate'] = completion_rate
     metrics['rolloutCompletionRate'] = completion_rate
@@ -286,8 +290,7 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
     metrics['warmupExcluded'] = n_warmup
 
     # ================= 9.1 统一的完整原生算法计时 =================
-    # 这是论文速度比较的主口径。固定输入实验在正式测量前单独预热；闭环
-    # 数据中的每个正式控制步都保留，不再事后删除前 5 步。
+    # Algorithm timing includes all formal control steps.
     finite_algorithm_times = algorithm_step_times[
         np.isfinite(algorithm_step_times) & (algorithm_step_times >= 0.0)]
     metrics['algorithmStepTimeCount'] = int(finite_algorithm_times.size)
@@ -357,8 +360,6 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
         metrics['cntApproximateIncumbent'] = 0
         metrics['cntNoneIncumbent'] = 0
 
-    # Keep four notions separate.  This prevents a positive fmincon exit flag
-    # (or a 100-step roll-out) from being reported as physical success.
     metrics['allSolverStepsStrict'] = bool(
         metrics['rolloutCompleted'] and
         metrics['cntStrictIncumbent'] == num_steps)
@@ -372,22 +373,12 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
         metrics['rolloutCompleted'] and
         metrics['maxWheelViol'] <= wheel_tol and
         metrics['maxConeViol'] <= cone_tol)
-    metrics['realizedWheelSpeedConstraintSatisfied'] = bool(
-        metrics['rolloutCompleted'] and
-        metrics['wheelSpeedViolationRatio'] == 0.0)
-    metrics['realizedSteeringRateConstraintSatisfied'] = bool(
-        metrics['rolloutCompleted'] and
-        metrics['steeringRateViolationRatio'] == 0.0)
-    metrics['realizedActuatorConstraintsSatisfied'] = bool(
-        metrics['realizedWheelSpeedConstraintSatisfied'] and
-        metrics['realizedSteeringRateConstraintSatisfied'])
-
-    _add_execution_policy_metrics(metrics, result, params)
+    _add_execution_policy_metrics(metrics, result)
     return metrics
 
 
-def _add_execution_policy_metrics(metrics, result, params):
-    """Apply algorithm-specific units and retain the old shared gate diagnostic."""
+def _add_execution_policy_metrics(metrics, result):
+    """Summarize recorded outcomes and offline violations in their own units."""
     tolerances = original_constraint_tolerances(result.algorithm)
     wheel_tol, cone_tol = (tolerances['wheel_excess_m_per_s'],
                            tolerances['cone_excess_m2_per_s2'])
@@ -405,43 +396,34 @@ def _add_execution_policy_metrics(metrics, result, params):
     metrics['cntConeViol'] = int(np.sum(cone > cone_tol))
     metrics['originalConstraintSatisfied'] = bool(metrics['rolloutCompleted'] and
         metrics['maxWheelViol'] <= wheel_tol and metrics['maxConeViol'] <= cone_tol)
-    if result.algorithm not in CPP_ALGORITHM_NAMES:
-        return
-    diagnostics = result.stepDiagnostics[:result.solvedCount]
-    selected = [d['native_execution'] for d in diagnostics if isinstance(d,dict)
-                and isinstance(d.get('native_execution'),dict)]
-    optimized = [e for e in selected if e.get('kind') in (1,2)]
-    metrics['selectedHpipmStatusCounts'] = dict(Counter(str(e.get('status')) for e in selected))
-    metrics['optimizedControlStepCount'] = len(optimized)
-    metrics['validatedFallbackStepCount'] = sum(e.get('kind') == 3 for e in selected)
-    metrics['selectedSolverSuccessOptimizedStepCount'] = sum(e.get('status') == 0 for e in optimized)
-    metrics['selectedNonzeroStatusOptimizedStepCount'] = sum(e.get('status') != 0 for e in optimized)
-    old_checks = [d.get('old_threshold_diagnostic',{}) for d in diagnostics]
-    metrics['oldSelectedHorizonChecksComplete'] = bool(len(old_checks) == result.solvedCount
-        and all('execution_hard_pass' in c for c in old_checks))
-    metrics['oldSelectedHorizonDiagnosticFailureCount'] = sum(c.get('execution_hard_pass') is False for c in old_checks)
-    # Legacy wheelAngles starts at the first command and misses initial nu0.
-    # C++ records an independent actual transition check at every control step.
-    checks = [d.get('executed_actuator_check',{}) for d in diagnostics]
-    complete = bool(result.solvedCount > 0 and len(checks) == result.solvedCount
-                    and all(c.get('evaluated') is True for c in checks))
-    metrics['realizedActuatorChecksComplete'] = complete
-    if complete:
-        speed_pass = [ok for c in checks for ok in c['wheel_speed_pass']]
-        rate_pass = [ok for c in checks for ok in c['steering_rate_or_zero_hold_pass']]
-        speeds = [speed for c in checks for speed in c['next_wheel_speeds_m_per_s']]
-        rates = [rate for c in checks for rate in c['steering_rates_rad_per_s'] if rate is not None]
-        metrics['wheelSpeedViolationRatio'] = sum(not ok for ok in speed_pass)/len(speed_pass)
-        metrics['steeringRateViolationRatio'] = sum(not ok for ok in rate_pass)/len(rate_pass)
-        metrics['maxWheelSpeedViolation'] = max(0.,max(speeds)-params.vehicle.vimax)
-        metrics['maxSteeringRateViolation'] = max(0.,max(rates)-params.vehicle.phidotmax) if rates else float('nan')
-        metrics['undefinedWheelOrientationTransitionCount'] = sum(sum(c['orientation_undefined']) for c in checks)
-    else:
-        metrics['wheelSpeedViolationRatio'] = float('nan')
-        metrics['steeringRateViolationRatio'] = float('nan')
-    metrics['realizedWheelSpeedConstraintSatisfied'] = bool(metrics['rolloutCompleted'] and complete and metrics['wheelSpeedViolationRatio'] == 0.)
-    metrics['realizedSteeringRateConstraintSatisfied'] = bool(metrics['rolloutCompleted'] and complete and metrics['steeringRateViolationRatio'] == 0.)
-    metrics['realizedActuatorConstraintsSatisfied'] = bool(metrics['realizedWheelSpeedConstraintSatisfied'] and metrics['realizedSteeringRateConstraintSatisfied'])
+    # C++ selects the requested final round. Report every HPIPM attempt,
+    # including failed steps, separately from outputs used by the simulator.
+    attempts = result.stepDiagnostics
+    diagnostics = attempts[:result.solvedCount]
+    selected = [d['native_execution'] for d in diagnostics
+                if isinstance(d.get('native_execution'), dict)]
+    optimized = [e for e in selected if e.get('kind') in (1, 2)]
+    statuses = [status for d in attempts for status in
+                d.get('iterations', {}).get('hpipm_status', [])]
+    metrics.update(
+        executionPolicy=next((d['execution_policy'] for d in attempts if 'execution_policy' in d), None),
+        executionChecksPerformed=False, executionChecksPassed=None,
+        constraintMetricScope='offline_executed_trajectory',
+        realizedActuatorChecksComplete=False, realizedActuatorConstraintsSatisfied=None,
+        realizedWheelSpeedConstraintSatisfied=None, realizedSteeringRateConstraintSatisfied=None,
+        hpipmStatusCounts=dict(Counter(map(str, statuses))),
+        selectedHpipmStatusCounts=dict(Counter(str(e['status']) for e in optimized)),
+        optimizedControlStepCount=len(optimized),
+        selectedSolverSuccessOptimizedStepCount=sum(e['status'] == 0 for e in optimized),
+        selectedNonzeroStatusOptimizedStepCount=sum(e['status'] != 0 for e in optimized),
+        validatedFallbackStepCount=0,
+        unavailableStepCount=sum(bool(d.get('step_failed')) for d in attempts),
+        allSolverStepsStrict=bool(metrics['rolloutCompleted'] and len(diagnostics) == result.solvedCount
+                                  and all(d.get('all_outer_solved') is True for d in diagnostics)))
+    if (not result.solvedCount or wheel.size != result.solvedCount or cone.size != result.solvedCount
+            or not np.isfinite(wheel).all() or not np.isfinite(cone).all()):
+        metrics['originalConstraintSatisfied'] = None
+        metrics['oldThresholdDiagnostic']['originalConstraintSatisfied'] = None
 
 
 def _path_length(path: np.ndarray) -> float:

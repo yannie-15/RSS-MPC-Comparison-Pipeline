@@ -1,13 +1,12 @@
 #include "rss/planner.hpp"
-#include "rss/pipeline_bridge.h"
 
-#include <cstddef>
+#include <algorithm>
 #include <iostream>
 #include <string>
 
 int main(int argc, char** argv)
 {
-    constexpr int kHorizon = RSS_CPP_HORIZON;
+    constexpr int kHorizon = RSS_CPP_PREDICTION_HORIZON;
     constexpr int N = 4;
     rss::RobotConfig<N> config{};
     for (int i = 1; i < argc; ++i) {
@@ -47,39 +46,21 @@ int main(int argc, char** argv)
     config.max_wheel_speed_mps = 5.0F;
     config.max_wheel_steering_rate_rad_per_s = 15.7079632679F;
 
-    const std::size_t stage_count =
-        static_cast<std::size_t>(kHorizon) + 1U;
-    double reference_pose_world[kHorizon + 1][3]{};
-
     rss::Planner<kHorizon, N> planner(config);
-    double current_pose_world[3]{};
+    double current_pose_world[3]{2.0F, -1.0F, 0.7F};
     double current_body_velocity[3]{};
-
-    // The paper/pipeline interface uses a world-frame pose and reference
-    // trajectory, while velocity is measured in the robot body frame.
-    current_pose_world[0] = 2.0F;
-    current_pose_world[1] = -1.0F;
-    current_pose_world[2] = 0.7F;
-
-    // Build a zero-error stationary world-frame reference. A real
-    // controller refreshes these K+1 rows and both measurements before
-    // every calculate() call. This paper demo requests the historical
-    // three-refinement experiment explicitly; the library default is two.
-    for (std::size_t stage = 0U; stage < stage_count; ++stage) {
-        reference_pose_world[stage][0] = current_pose_world[0];
-        reference_pose_world[stage][1] = current_pose_world[1];
-        reference_pose_world[stage][2] = current_pose_world[2];
-    }
+    double reference[kHorizon + 1][3]{};
 
     if (config.tracking_mode == rss::TrackingMode::Velocity) {
-        double reference_body_velocity[kHorizon + 1][3]{};
+        // Body-frame target [vx, vy, omega].
         current_body_velocity[0] = .5;
-        for (auto& row : reference_body_velocity) row[0] = 1.;
-        planner.calculateVelocity(current_pose_world, reference_body_velocity,
-                                  current_body_velocity, 3);
+        for (auto& row : reference) row[0] = 1.;
     } else {
-        planner.calculate(current_pose_world, reference_pose_world, current_body_velocity, 3);
+        // Stationary world-frame target [x, y, yaw].
+        for (auto& row : reference) std::copy_n(current_pose_world, 3, row);
     }
+    // The demo requests three RSS rounds. Omit the last argument for the default two.
+    planner.calculate(current_pose_world, reference, current_body_velocity, 3);
 
     // First predicted body velocity [vx, vy, yaw_rate]. The pointer remains
     // valid until planner is destroyed and is updated by the next call.

@@ -58,8 +58,7 @@ typedef struct RssCppIterationDiagnostics {
     double hpipm_objective;
     double solve_time_seconds;
     int32_t solution_finite;
-    // RSS anchor eligibility: solver SUCCESS plus execution and convex checks.
-    // A candidate can be executable even when this field is zero.
+    // Finite controls can form the next RSS anchor regardless of HPIPM status.
     int32_t accepted;
 } RssCppIterationDiagnostics;
 
@@ -70,9 +69,10 @@ typedef struct RssCppResult {
     // body_velocity]. Velocity: [reconstructed world_pose; body_velocity];
     // this compatibility array is not the native three-state solver output.
     double x[(RSS_CPP_HORIZON + 1) * 6];
-    // The first N slots are active, where N is the requested outer-iteration
-    // count. Remaining ABI-compatible slots have status=-1 and accepted=0.
+    // Attempted rounds occupy the first slots. Unused slots have status=-1
+    // and accepted=0. The output arrays describe the last round only.
     RssCppIterationDiagnostics diagnostic[RSS_CPP_MAX_OUTER_ITERATIONS];
+    // True if HPIPM returned SUCCESS in every requested round.
     int32_t all_iterations_solved;
     // Planner::calculate only: prepare + requested outer solves + C++
     // bookkeeping.
@@ -94,7 +94,7 @@ typedef struct RssCppResultV2 {
     RssCppResult compatibility;
     int32_t native_state_dimension;
     int32_t raw_velocity_available;
-    // Actual selected solver nu[K+1][3]; unavailable (NaN buffer) for fallback.
+    // Last solver nu[K+1][3], filled with NaNs when unavailable.
     double solver_raw_nu[(RSS_CPP_HORIZON + 1) * 3];
     // Derived in the native controller, before its complete timer ends.
     double reconstructed_pose_world[(RSS_CPP_HORIZON + 1) * 3];
@@ -137,7 +137,7 @@ RSS_CPP_API void* rss_cpp_create_with_tracking_mode(
 // Versioned constructor. The deprecated velocity_formulation argument accepts
 // only NULL or "reduced3"; task alone selects position6 or velocity3.
 // "legacy6" is rejected: no six-state velocity controller is available.
-// Native mode defaults and all robot checks are independent of formulation.
+// Both formulations use the selected solver mode's native defaults.
 RSS_CPP_API void* rss_cpp_create_v2(
     const RssCppConfig* config, int32_t outer_iterations,
     const char* hpipm_mode, const char* tracking_mode,
@@ -178,7 +178,9 @@ RSS_CPP_API const char* rss_cpp_dimensions_json(void* handle);
 
 // Thread-local diagnostic text for the most recent bridge error.
 RSS_CPP_API const char* rss_cpp_last_error(void);
-// Final execution choice and independent constraint checks for this handle.
+// Last-round diagnostics. "usable" indicates numerical output only.
+// kind=1 denotes SUCCESS, 2 denotes other finite results, 0 means unavailable.
+// No execution checks or fallback. Feasibility fields are null.
 RSS_CPP_API const char* rss_cpp_execution_info_json(void* handle);
 // Actual native argument fields for this handle; no inferred default values.
 RSS_CPP_API const char* rss_cpp_hpipm_settings_json(void* handle);

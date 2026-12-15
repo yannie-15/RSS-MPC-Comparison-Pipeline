@@ -1,4 +1,4 @@
-"""C++ RSS 单场景运行器，默认 K=20、dt=0.01 s、最多两轮 RSS。
+"""C++ RSS 单场景运行器，默认 K=20、dt=0.01 s、两轮 RSS。
 
 python -m pipeline.main --seed 0 --tracking-mode position
 python -m pipeline.main --seed 0 --tracking-mode velocity --velocity-constant 0.5,0,0
@@ -124,6 +124,9 @@ def _per_outer_rows(result):
                 'step_approximate': diagnostic.get(
                     'step_approximate', False),
             }
+            if 'execution_policy' in diagnostic:
+                row['execution_policy'] = diagnostic['execution_policy']
+                row['execution_checks_performed'] = diagnostic['execution_checks_performed']
             for key, value in iteration_data.items():
                 if isinstance(value, (list, tuple)):
                     row[key] = value[outer] if outer < len(value) else None
@@ -171,14 +174,14 @@ def _resolve_outer_iterations(algorithm: str, iters) -> int:
 
 
 def _resolve_hpipm_iteration_limit(algorithm: str, value) -> int:
-    """Keep legacy integer storage; C++ obtains its cap from mode defaults."""
+    """The solver reads the iteration budget from its HPIPM mode."""
     algorithm = str(algorithm).lower()
     if algorithm not in CPP_ALGORITHMS:
         raise ValueError('Unsupported C++ algorithm')
     if value is not None:
         raise ValueError('C++ HPIPM uses the selected mode defaults; '
                          '--hpipm-iter-max overrides are not supported')
-    return 0  # Legacy ABI slot, not a native HPIPM iteration limit.
+    return 0  # Reserved ABI slot, not a native HPIPM iteration limit.
 
 
 def _resolve_hpipm_mode(algorithm: str, value):
@@ -202,14 +205,14 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
     """单次完整 pipeline 运行, 返回 {'run_dir', 'metrics', 'success', ...}.
 
     iters: proposed 算法的 SCP 外层迭代数 (每步 HPIPM 求解次数)。省略时
-        `proposed-2iter-cpp` 自动取 2、`proposed-3iter-cpp` 自动取 3，
+        `proposed-2iter-cpp` 自动取 2、`proposed-3iter-cpp` 自动取 3。
     hpipm_mode: C++ 所选 HPIPM 模式（默认 speed_abs），完整采用该模式原生默认参数。
-    hpipm_iter_max: C++ 禁止覆盖模式默认上限；共享参数中的 0 仅是未使用占位。
+    hpipm_iter_max: C++ 使用模式原生迭代上限。
     vimax/phidotmax: 覆盖约束值 (轮速上限 m/s / 转向速率上限 rad/s);
         默认 None = 用场景值 (seed=0 即论文基准 5 / 5π).
     rho: 控制正则化 rho 序列; None = 各算法默认值, [v] = 常数,
         C++ 只接受固定 rho；传入序列时各项必须完全相同。
-    integrator: 真实动力学 (plant) 积分方式 ('euler' 默认 golden 口径 |
+    integrator: 真实动力学 (plant) 积分方式 ('euler' 默认 |
         'ode45' scipy RK45 高保真积分), 所有注册算法统一生效,
         算法内部预测模型不变; 非默认时结果目录加 _ode45 后缀.
     """
@@ -464,6 +467,8 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
     }
     if is_cpp_algo:
         config_payload['run_info']['solver_parameter_policy'] = 'hpipm_mode_defaults'
+        config_payload['run_info']['execution_policy'] = first_diagnostic.get('execution_policy')
+        config_payload['run_info']['execution_checks_performed'] = first_diagnostic.get('execution_checks_performed')
         config_payload['run_info']['legacy_solver_slots_are_unused_placeholders'] = [
             'tol', 'iter_max', 'mu0', 'warm_start']
     if result.backendSource is not None:
@@ -541,8 +546,12 @@ def np_save(path, result, metrics=None):
         for key in ('returned_x', 'returned_u', 'raw_x'):
             arrays = [(d.get('native_execution') or {}).get(key) if key == 'raw_x'
                       else d.get(key) for d in result.stepDiagnostics]
-            if arrays and all(a is not None for a in arrays):
-                payload['predicted_'+key] = np.asarray(arrays, dtype=float)
+            example = next((a for a in arrays if a is not None), None)
+            if example is not None:
+                # Keep earlier predictions if the final call produced no output.
+                missing = np.full(np.shape(example), np.nan)
+                payload['predicted_'+key] = np.asarray(
+                    [a if a is not None else missing for a in arrays], dtype=float)
         if result.tracking_mode == 'velocity':
             available = np.asarray([bool(d.get('solver_raw_nu_available')) for d in result.stepDiagnostics])
             raw_nu = np.full((len(available), result.prediction_horizon+1, 3), np.nan)
@@ -621,8 +630,8 @@ def main(argv=None):
     parser.add_argument('--steps', type=int, default=None, help='Finite rollout length; position may truncate only')
     parser.add_argument('--algorithm', default='proposed-2iter-cpp',
                         choices=sorted(ALGORITHMS.keys()),
-                        help='C++ RSS 原生入口：proposed-2iter-cpp 默认最多两轮；'
-                             'proposed-3iter-cpp 显式最多三轮')
+                        help='C++ RSS 原生入口：proposed-2iter-cpp 默认两轮；'
+                             'proposed-3iter-cpp 显式三轮')
     parser.add_argument('--K', type=int, default=None,
                         help='MPC 预测时域 K；省略时默认20；'
                              'C++ 必须与所加载DLL的实际horizon一致')
@@ -631,8 +640,7 @@ def main(argv=None):
                              'proposed-2iter-cpp=2，proposed-3iter-cpp=3；显式值与 C++ '
                              '入口名冲突时报错')
     parser.add_argument('--hpipm-iter-max', type=int, default=None,
-                        help='保留旧选项以给出明确错误；C++ 使用所选 HPIPM '
-                             '模式的全部原生默认值，禁止覆盖内层迭代上限')
+                        help=argparse.SUPPRESS)
     parser.add_argument('--hpipm-mode', default=None,
                         choices=['robust', 'speed_abs', 'speed', 'balance'],
                         help='C++ HPIPM 模式（默认 speed_abs）；全部求解参数使用模式默认值')
@@ -648,7 +656,7 @@ def main(argv=None):
                         choices=['euler', 'ode45', 'rk45'],
                         help='真实动力学 (plant) 状态推进方式, 所有注册算法统一'
                              '生效, 算法内部预测模型不变: euler = 定步长'
-                             '显式欧拉 (默认, golden 基准口径); '
+                             '显式欧拉 (默认); '
                              'ode45 = scipy RK45 (Dormand-Prince 4(5)) '
                              '单步高保真积分；rk45 为 ode45 的同义入口')
     parser.add_argument('--algorithm-warmup-calls', type=int, default=0,
@@ -662,7 +670,7 @@ def main(argv=None):
     if args.algorithm in CPP_ALGORITHMS and args.hpipm_iter_max is not None:
         parser.error('C++ uses the selected HPIPM mode defaults; omit --hpipm-iter-max')
 
-    # dt (tau) 写死为 0.01 s, 不作为命令行参数
+    # dt (tau) = 0.01 s
     integrator = args.integrator
     if integrator == 'rk45':
         integrator = 'ode45'

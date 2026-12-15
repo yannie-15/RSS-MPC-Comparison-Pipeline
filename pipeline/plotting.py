@@ -1,8 +1,4 @@
-"""结果画图: 轨迹跟踪 / 跟踪误差 / 轮速 / 转向速率 / 求解时长 / 控制输入.
-
-对应 MATLAB plot_results.m / plot_one_algorithm.m 的核心图, 全部落盘 PNG
-(matplotlib Agg 后端, 无需显示环境).
-"""
+"""闭环轨迹、跟踪误差、轮速、转向速率、求解时长与控制增量图。"""
 
 from pathlib import Path
 import numpy as np
@@ -11,7 +7,7 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt   # noqa: E402
 
-# ================= 统一绘图风格 (对齐 RSS_proposed 0121 仓库 plot_results.m) =================
+# ================= 统一绘图风格 =================
 # 配色 = slanCL(1148) 前 5 色 (提取自 slandarer/MATLAB-2000-palettes 官方 slanCL_Data.mat)
 SLANCL_1148 = ['#486030',   # 1: Wheel 1
                '#C03018',   # 2: Wheel 2 / Simulation Results

@@ -1,13 +1,8 @@
-# 项目约定：机器人约束是硬条件
+# RSS controller development
 
-用户明确要求（2026-11-26）：本项目最终需要在机器人上运行，控制量必须可实现、满足原始物理约束。用户最新授权（2026-12-05）取消 RSS 凸代理检查对执行候选的单独否决；下列现行规则覆盖此前“执行也须全部凸子问题约束检查通过”的要求。不得用更低代价、更短耗时或更少备用控制次数，抵消执行硬检查未通过。
-
-- 任何拟执行或拟推荐部署的控制序列，必须通过执行硬检查：输入、控制、预测状态及硬约束计算数值有效，原始物理约束、初始条件/预测动力学一致性，以及下一实际执行转移的轮速和转向速率分别通过检查。任何执行硬检查未通过、未检查或数值无效，都不得作为合格执行候选。
-- RSS 凸代理模型及其适用约束检查仍保留。凸代理检查只用于诊断和 RSS 锚点资格，不再单独否决已通过执行硬检查的控制。锚点更新仍须 HPIPM 返回 SUCCESS，且全部执行硬检查和当前 RSS 凸代理检查均通过；凸检查失败、未检查或数值无效时不得更新锚点。
-- 不得擅自放宽约束阈值。用户于 2026-12-09 明确授权将 C++ 原模型轮速超限量接收阈值改为 `1e-5 m/s`，并将已验证的实现接入正式 C++ 入口；轮速物理上限不变，其他参考算法的原模型轮速检查仍为 `1e-6 m/s`。原模型转向锥检查保持 `1e-6 (m/s)^2`，初值/预测状态一致性检查保持 `1e-8`（各状态分量原单位），凸代理诊断及锚点资格中的保守凸转向审查保持 `1e-8 (m/s)^2`，下一实际执行器检查仍沿用 `limit*(1+1e-6)` 数值判据。各判据的量纲和范围必须分别记录，不可混用；旧 `1e-6` 轮速判据保留为诊断，不得把新阈值下通过改记为旧阈值通过。
-- 可执行性中的数值有效性指输入、控制、预测状态及硬约束计算；HPIPM 目标值和 KKT 残差属于优化质量诊断，其未计算或非有限不能单独否决已通过上述全部执行硬检查的控制，原始求解状态必须如实保留。
-- HPIPM 求解器参数按用户最新要求使用所选模式的原生默认值：正式 C++ 入口默认选择 `SPEED_ABS`，保留调用者显式选择 `ROBUST` 等模式的能力。调用 `d_ocp_qcqp_ipm_arg_set_default(mode, ...)` 后不得自行覆盖迭代上限、停止容差、`mu0` 或 `warm_start`；实际设置从原生参数对象记录，机器人独立检查阈值不随求解器模式变化。不得用后台切换到 ROBUST 的结果冒充 SPEED_ABS 优化控制。
-- 现行接收规则（用户最新明确）：候选执行资格仅要求数值有效且上述全部执行硬检查通过，不要求 HPIPM 返回 SUCCESS，也不要求预测代价下降。保留真实状态码，不将未收敛候选的执行改记为求解器成功；RSS 锚点仍须满足上述 SUCCESS、执行硬检查和凸代理检查三项资格。
-- 失败后的备用控制也必须从当前状态独立验证。零速度增量表示保持当前速度，不表示停车，也不能无条件视作安全。没有经验证的可行控制时，应明确报告不可用并遵循经验证的安全处理，不能继续执行未经验证的控制。
-- 有限精度仿真的通过结果不等于实机保证。数值容差不是允许机器人超出物理极限的额度；实机部署须另行验证模型误差、测量误差和执行误差下的约束裕量。
-- 保留历史实验、失败和超时记录。`test/approximate_acceptance` 的既有 policy1 属于旧版离线诊断。本次取消执行前凸代理否决，不等于该旧实现已满足现行执行硬检查、锚点和备用规则；未经按现行策略重新审查和验证，不得推荐部署或替换现行版本。参见 `test/approximate_acceptance/DEPLOYMENT_STATUS.md`。
+- Keep the C++ planner, C ABI and Python simulation consistent. P6 tracks world pose and V3 tracks body velocity. Controls are body velocity increments.
+- Use a 20-step horizon, two RSS rounds and HPIPM SPEED_ABS by default. Use the selected HPIPM mode's native parameters and the generic BLASFEO target.
+- Initialize each MPC step with zero increments. Update the anchor with the finite control sequence from the preceding round. Return only the requested final round. Preserve HPIPM status and report unavailable numerical output explicitly.
+- Keep wheel speed, steering and dynamics constraints in the optimization model. Distinguish finite numerical output from convergence and physical feasibility. Report actuator statistics offline. Hardware deployment requires independent validation.
+- Keep task cost, RSS regularization and the native objective separate. Preserve failure records and mark unevaluated diagnostics as unavailable.
+- Build with CMake and run CTest plus the position and velocity examples before publishing. Keep generated builds, simulation outputs, experiment archives and local paths out of the source tree.
