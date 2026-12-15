@@ -31,7 +31,23 @@ Try a single planning step with the [C++ example](cpp_ocp_qcqp/example/paper_dem
 ./cpp_ocp_qcqp/build/release/rss_ocp_qcqp_demo.exe --tracking-mode velocity
 ```
 
-The example prints the next body velocity, HPIPM status and native state dimensions. For direct integration, see the [C++ interface guide](cpp_ocp_qcqp/docs/user-guide.md).
+The example runs two RSS rounds and prints `tracking_mode`, `hpipm_status` and `body_velocity`.
+
+## One planning step
+
+Call `int status = planner.calculate(pose, reference, body_velocity);` once per control step. The optional fourth argument sets the number of RSS rounds and defaults to two. The first round starts with zero velocity increments. Each subsequent round uses the previous round's increments to update the steering constraints and the penalty for moving away from that plan. HPIPM solves each problem in the native state coordinates with wheel speed and steering constraints.
+
+The return value is the native HPIPM status from the final round. The [C++ interface](cpp_ocp_qcqp/docs/user-guide.md) exposes the corresponding predictions through three accessors.
+
+| Accessor | Contents |
+| --- | --- |
+| `planner.velocity()` | Next body velocity `[vx, vy, omega]` |
+| `planner.controlSequence()` | `K` body velocity increments `[Δvx, Δvy, Δomega]` |
+| `planner.state(k)` | State at stage `0..K`. P6 returns `[ex, ey, e_yaw, vx, vy, omega]`. V3 returns `[vx, vy, omega]` |
+
+The Python runner calls the [C interface](cpp_ocp_qcqp/include/rss/pipeline_bridge.h). It creates a planner with `rss_cpp_create_with_tracking_mode`, calls `rss_cpp_solve` for position tracking or `rss_cpp_solve_velocity` for velocity tracking, then releases the planner with `rss_cpp_destroy`.
+
+The status describes solver convergence. Hardware use requires independent verification of the predicted motion and the next actuator command.
 
 ## Run the closed-loop simulation
 
@@ -45,7 +61,7 @@ python -m pipeline.main --seed 0 --tracking-mode position --hpipm-mode speed_abs
 python -m pipeline.main --seed 0 --tracking-mode position --hpipm-mode robust
 ```
 
-Use `--algorithm proposed-3iter-cpp` for three RSS rounds. The default is `proposed-2iter-cpp`. Each HPIPM mode uses its native parameter defaults. To change the compiled horizon, see [build options](cpp_ocp_qcqp/README.md#build-options). Run `python -m pipeline.main --help` for all options.
+The default `proposed-2iter-cpp` runs two RSS rounds per step. Choose `--algorithm proposed-3iter-cpp` for three rounds or set a positive count with `--iters`. Each HPIPM mode uses its native parameter defaults. To change the compiled horizon, see [build options](cpp_ocp_qcqp/README.md#build-options). Run `python -m pipeline.main --help` for all options.
 
 ### Track a time-varying velocity
 
@@ -74,10 +90,9 @@ The runner prints the output directory. Use `--out` to choose a separate root fo
 | `run_config.json` | Scenario, horizon, task and solver configuration |
 | `simulation_data.npz` | Reference, executed controls, vehicle motion and stage costs |
 | `metrics.json` | Tracking errors, cumulative task cost and timing summaries |
-| `step_diagnostics.jsonl` | MPC inputs, predicted sequences, numerical availability and solver settings |
-| `per_outer.jsonl` | HPIPM status, iteration count and diagnostic values for each RSS round |
+| `step_diagnostics.jsonl` | Per-step records from the Python simulation, including the final HPIPM status |
 
-The planner returns the requested final round. A finite result can accompany a nonzero HPIPM status. Check numerical availability and solver convergence separately. Wheel speed and steering constraints are part of the optimization model. The simulation reports actuator statistics after the rollout. Hardware integration requires independent validation of the command and actuator limits.
+The Python runner advances the simulated robot and computes tracking errors and actuator statistics from the resulting trajectory.
 
 ## Project map
 

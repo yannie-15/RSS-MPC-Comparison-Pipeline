@@ -77,65 +77,6 @@ def _write_jsonl(path: Path, rows) -> None:
             stream.write('\n')
 
 
-def _per_outer_rows(result):
-    """Flatten each step's solver diagnostics to one raw row per solve/outer."""
-    rows = []
-    for step, diagnostic in enumerate(result.stepDiagnostics, start=1):
-        if not isinstance(diagnostic, dict):
-            continue
-        iteration_data = diagnostic.get('iterations')
-        if isinstance(iteration_data, dict):
-            sequence_lengths = [
-                len(value) for value in iteration_data.values()
-                if isinstance(value, (list, tuple))
-            ]
-            outer_count = max(sequence_lengths, default=1)
-        else:
-            iteration_data = {}
-            outer_count = 1
-        for outer in range(outer_count):
-            row = {
-                'seed': int(result.seed_id),
-                'algorithm': result.algorithm,
-                'step': step,
-                'outer': outer + 1,
-                'step_total_solve_time_s': diagnostic.get(
-                    'total_solve_time'),
-                'algorithm_step_time_s': diagnostic.get(
-                    'algorithm_step_time_s'),
-                'algorithm_time_source': diagnostic.get(
-                    'algorithm_time_source'),
-                'cpp_calculate_time_s': diagnostic.get(
-                    'cpp_calculate_time_s'),
-                'cpp_prepare_time_s': diagnostic.get(
-                    'cpp_prepare_time_s'),
-                'ffi_call_time_s': diagnostic.get('ffi_call_time_s'),
-                'ctypes_call_time_s': diagnostic.get(
-                    'ctypes_call_time_s'),
-                'ctypes_minus_cpp_time_s': diagnostic.get(
-                    'ctypes_minus_cpp_time_s'),
-                'call_and_conversion_overhead_estimate_s': diagnostic.get(
-                    'call_and_conversion_overhead_estimate_s'),
-                'data_conversion_time_s': diagnostic.get(
-                    'data_conversion_time_s'),
-                'python_postprocess_time_s': diagnostic.get(
-                    'python_postprocess_time_s'),
-                'step_failed': diagnostic.get('step_failed', False),
-                'step_approximate': diagnostic.get(
-                    'step_approximate', False),
-            }
-            if 'execution_policy' in diagnostic:
-                row['execution_policy'] = diagnostic['execution_policy']
-                row['execution_checks_performed'] = diagnostic['execution_checks_performed']
-            for key, value in iteration_data.items():
-                if isinstance(value, (list, tuple)):
-                    row[key] = value[outer] if outer < len(value) else None
-                elif outer == 0:
-                    row[key] = value
-            rows.append(row)
-    return rows
-
-
 def _record_run_exception(run_dir: Path, *, seed_id: int, algorithm: str,
                           stage: str, error: Exception,
                           started_at: float) -> dict:
@@ -166,7 +107,7 @@ def _record_run_exception(run_dir: Path, *, seed_id: int, algorithm: str,
 
 
 def _resolve_outer_iterations(algorithm: str, iters) -> int:
-    """Resolve an omitted outer count without contradicting an algorithm name."""
+    """Use the selected algorithm's round count when --iters is omitted."""
     algorithm = str(algorithm).lower()
     if iters is None:
         return int(CPP_ALGORITHM_OUTER_ITERATIONS.get(algorithm, 3))
@@ -234,12 +175,6 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         raise ValueError('Velocity reference/weights require --tracking-mode velocity')
     hpipm_mode = _resolve_hpipm_mode(algorithm, hpipm_mode)
     backend = 'cpp-ctypes'
-    if is_cpp_algo:
-        expected_outer_iterations = CPP_ALGORITHM_OUTER_ITERATIONS[algorithm]
-        if int(iters) != expected_outer_iterations:
-            raise ValueError(
-                f'{algorithm} requires --iters {expected_outer_iterations}; '
-                f'received {iters}. Choose the matching C++ algorithm entry.')
     if out_root is None:
         root = Path(__file__).resolve().parent.parent
         out_root = root / 'results' / 'pipeline'
@@ -249,7 +184,8 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         run_name += '_velocity3'
     if steps is not None:
         run_name += f'_steps{steps}'
-    # 原生入口名称已明确 outer 预算。
+    if iters != CPP_ALGORITHM_OUTER_ITERATIONS[algorithm]:
+        run_name += f'_iters{iters}'
     if vimax is not None:
         run_name += f'_vimax{vimax:g}'
     if phidotmax is not None:
@@ -412,7 +348,7 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         print(f'[{algorithm}] 绘图失败（数值结果已保留）: {exc}')
     phase_timings['plotting_s'] = time.perf_counter() - plotting_start
 
-    # 4.3 原始数组和逐步/逐 outer 诊断。JSONL 可流式读取，失败步保留。
+    # 4.3 原始数组和逐步记录。JSONL 可流式读取，失败步保留。
     raw_write_start = time.perf_counter()
     np_save(run_dir / 'simulation_data.npz', result, metrics)
     _write_jsonl(
@@ -421,7 +357,6 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
             'seed': int(seed_id), 'algorithm': algorithm, 'step': index,
             'diagnostics': diagnostic,
         } for index, diagnostic in enumerate(result.stepDiagnostics, start=1)))
-    _write_jsonl(run_dir / 'per_outer.jsonl', _per_outer_rows(result))
     phase_timings['raw_artifact_serialization_s'] = (
         time.perf_counter() - raw_write_start)
     phase_timings['pipeline_to_metadata_write_s'] = (
@@ -451,14 +386,7 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         'failure_reason': result.failureReason,
         'first_fail_step': result.firstFailStep,
         'artifact_errors': artifact_errors,
-        'requested_backend_solver_settings': first_diagnostic.get(
-            'requested_solver_settings'),
-        'effective_backend_solver_settings': first_diagnostic.get(
-            'effective_solver_settings'),
-        'native_dimensions': first_diagnostic.get('native_dimensions'),
         'native_state_dimension': first_diagnostic.get('native_state_dimension'),
-        'state_model': first_diagnostic.get('state_model'),
-        'prediction_state_kind': first_diagnostic.get('prediction_state_kind'),
         'timing_scope_note': (
             'algorithmStepTimes is the paper-facing native algorithm metric; '
             'it excludes Python/FFI/file I/O. '
@@ -485,7 +413,7 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
                          f'omega_RMSE={metrics["angularVelocityRMSE_rad_per_s"]:.6f} rad/s, '
                          if tracking_mode == 'velocity' else f'RMSE={metrics["rmse"]:.6f}, ')
         print(f'[{result.algorithm}: {result.scenario_name}] ' + error_summary +
-              f'medianSolveTime={metrics["medianSolveTime"]:.4f}s, '
+              f'medianAlgorithmStepTime={metrics["medianAlgorithmStepTime"]:.4f}s, '
               f'J={metrics["J"]:.4f}, '
               f'validSteps={n_valid}/{result.solvedCount}')
     else:
@@ -525,14 +453,14 @@ def np_save(path, result, metrics=None):
         'iterations': result.iterations,
         'stepFailed': result.stepFailed,
         'stepFinite': result.stepFinite,
-        'stepApproximate': result.stepApproximate,
         'wheelViolPerStep': result.wheelViolPerStep,
         'coneViolPerStep': result.coneViolPerStep,
-        'incumbentTypes': np.array(result.incumbentTypes, dtype=object),
         'stageCosts': (np.asarray(result.stageCosts, dtype=float)
                        if result.stageCosts is not None else
                        np.zeros(0, dtype=float)),
     }
+    payload['hpipm_status'] = np.asarray([
+        d.get('hpipm_status', np.nan) for d in result.stepDiagnostics])
     if result.tracking_mode == 'velocity':
         m = result.solvedCount
         payload.update(
@@ -543,28 +471,18 @@ def np_save(path, result, metrics=None):
             cumulativeTaskCosts=np.cumsum(result.stageCosts))
         payload['attemptedNativeAlgorithmStepTimes_s'] = np.asarray([
             d.get('algorithm_step_time_s', np.nan) for d in result.stepDiagnostics])
-        for key in ('returned_x', 'returned_u', 'raw_x'):
-            arrays = [(d.get('native_execution') or {}).get(key) if key == 'raw_x'
-                      else d.get(key) for d in result.stepDiagnostics]
-            example = next((a for a in arrays if a is not None), None)
-            if example is not None:
-                # Keep earlier predictions if the final call produced no output.
-                missing = np.full(np.shape(example), np.nan)
-                payload['predicted_'+key] = np.asarray(
-                    [a if a is not None else missing for a in arrays], dtype=float)
-        if result.tracking_mode == 'velocity':
-            available = np.asarray([bool(d.get('solver_raw_nu_available')) for d in result.stepDiagnostics])
-            raw_nu = np.full((len(available), result.prediction_horizon+1, 3), np.nan)
-            poses = np.full((len(available), result.prediction_horizon+1, 3), np.nan)
-            native_nx = np.full(len(available), -1, dtype=int)
-            for i, diagnostic in enumerate(result.stepDiagnostics):
-                if available[i]: raw_nu[i] = np.asarray(diagnostic['solver_raw_nu'], dtype=float)
-                if diagnostic.get('reconstructed_pose_world') is not None:
-                    poses[i] = diagnostic['reconstructed_pose_world']
-                if diagnostic.get('native_state_dimension') is not None:
-                    native_nx[i] = diagnostic['native_state_dimension']
-            payload.update(solver_raw_nu=raw_nu, solver_raw_nu_available=available,
-                reconstructed_pose_world=poses, native_state_dimension=native_nx)
+        # V3 returns only body velocities. A failed step has no prediction.
+        n, k = len(result.stepDiagnostics), result.prediction_horizon
+        raw_nu = np.full((n, k + 1, 3), np.nan)
+        controls = np.full((n, 3, k), np.nan)
+        available = np.zeros(n, dtype=bool)
+        for i, diagnostic in enumerate(result.stepDiagnostics):
+            if 'solver_raw_nu' in diagnostic:
+                available[i] = True
+                raw_nu[i] = diagnostic['solver_raw_nu']
+                controls[i] = diagnostic['returned_u']
+        payload.update(solver_raw_nu=raw_nu, solver_raw_nu_available=available,
+                       predicted_returned_u=controls)
     if metrics is not None:
         payload['windowCosts6'] = np.asarray(
             metrics.get('windowCosts6', []), dtype=float)
@@ -572,45 +490,6 @@ def np_save(path, result, metrics=None):
             metrics.get('windowSolveTimes6', []), dtype=float)
         payload['windowAlgorithmTimes6'] = np.asarray(
             metrics.get('windowAlgorithmTimes6', []), dtype=float)
-    # 每步每轮代价（multi-iter 收敛轨迹）：供“不同 rho 对多轮迭代代价/速度的影响”分析。
-    # stepDiagnostics[k]['iterations']['optval'] 是长度为 max_iter 的列表（每轮 OCP 最优代价）。
-    if getattr(result, 'stepDiagnostics', None):
-        iters_list = [
-            diagnostic['iterations']
-            for diagnostic in result.stepDiagnostics
-            if isinstance(diagnostic, dict) and
-            isinstance(diagnostic.get('iterations'), dict)
-        ]
-        if iters_list:
-            lengths = [
-                len(value)
-                for iteration in iters_list for value in iteration.values()
-                if isinstance(value, (list, tuple))
-            ]
-            width = max(lengths, default=1)
-
-            def iteration_matrix(key, *, numeric=True):
-                rows = []
-                for iteration in iters_list:
-                    values = iteration.get(key, [])
-                    if not isinstance(values, (list, tuple)):
-                        values = [values]
-                    fill = float('nan') if numeric else None
-                    row = list(values[:width]) + [fill] * max(
-                        0, width - len(values))
-                    if numeric:
-                        row = [fill if value is None else value
-                               for value in row]
-                    rows.append(row)
-                return np.asarray(rows, dtype=float if numeric else object)
-
-            payload['iterOptval'] = iteration_matrix('optval')
-            payload['iterStatus'] = iteration_matrix(
-                'status', numeric=False)
-            payload['iterSolveTime'] = iteration_matrix('solve_time')
-            payload['iterTrueCost'] = iteration_matrix('true_cost')
-            payload['iterHpipmStatus'] = iteration_matrix('hpipm_status')
-            payload['iterHpipmIterations'] = iteration_matrix('hpipm_iters')
     np.savez(path, **payload)
 
 
@@ -636,9 +515,7 @@ def main(argv=None):
                         help='MPC 预测时域 K；省略时默认20；'
                              'C++ 必须与所加载DLL的实际horizon一致')
     parser.add_argument('--iters', type=int, default=None,
-                        help='SCP outer 次数；省略时由算法名自动确定：'
-                             'proposed-2iter-cpp=2，proposed-3iter-cpp=3；显式值与 C++ '
-                             '入口名冲突时报错')
+                        help='RSS 外层轮数。默认按所选入口取 2 或 3，可显式指定其他轮数。')
     parser.add_argument('--hpipm-iter-max', type=int, default=None,
                         help=argparse.SUPPRESS)
     parser.add_argument('--hpipm-mode', default=None,

@@ -1,27 +1,31 @@
-# RSS C++ controller
+# RSS C++ planner
 
-The `rss_ocp_qcqp` CMake target provides a C++17 planner with compile-time horizon `K` and wheel count `N`. The planner owns one HPIPM backend selected by `RobotConfig<N>::tracking_mode`. Each call to `calculate()` plans one MPC step.
+One call to `Planner<K, N>::calculate()` plans `K` intervals for a robot with `N` steerable wheels. With a 10 ms period and `K = 20`, the planner looks 200 ms ahead. It computes 20 changes in body velocity and 21 states, including the initial state.
 
-[Build and run](../README.md#build-on-windows-x64) · [C++ and C interfaces](docs/user-guide.md) · [Standalone example](example/paper_demo.cpp)
+[Build on Windows](../README.md#build-on-windows-x64) · [Interface guide](docs/user-guide.md) · [Standalone example](example/paper_demo.cpp)
 
-## Prediction and control
+## Choose a task
 
-Each control is a three-component increment in body velocity. Given the current velocity $\nu_0$, the next command is $\nu_1=\nu_0+u_0$. The planner returns the full horizon for inspection. A receding-horizon loop uses the first command and replans from the next measurement.
-
-| Task | State in HPIPM | Tracking error at stage $j$ |
+| Task | Input reference at each sample | Output of `planner.state(k)` |
 | --- | --- | --- |
-| `TrackingMode::Position` | Six components | World position and yaw relative to the reference pose |
-| `TrackingMode::Velocity` | Three components | Body velocity relative to the reference velocity |
+| `TrackingMode::Position` (P6, default) | World pose `[x, y, yaw]` | World pose error and body velocity `[ex, ey, e_yaw, vx, vy, omega]` |
+| `TrackingMode::Velocity` (V3) | Body velocity `[vx, vy, omega]` | Body velocity `[vx, vy, omega]` |
 
-The reference contains `K + 1` rows. Row 0 represents the current sample. The task cost uses rows 1 through K and all K velocity increments.
+## Plan one step
 
-$$
-J = \sum_{k=0}^{K-1} \left(e_{k+1}^{\mathsf T} Q_{\mathrm{task}} e_{k+1} + u_k^{\mathsf T} R u_k\right)
-$$
+```cpp
+const int status = planner.calculate(pose, reference, body_velocity);
+const double* next = planner.velocity();
+const auto u = planner.controlSequence();
+const double* terminal = planner.state(K);
+```
 
-The Python runner uses $Q=\mathrm{diag}(30,30,1)$ for position, $Q_v=I_3$ for velocity and $R=0.3I_3$. Set the matrices in `RobotConfig` when embedding the C++ planner. The velocity objective depends only on velocity errors and control increments.
+Each row of `u` is a change in body velocity. If the robot is moving forward at 0.5 m/s and the first increment is 0.1 m/s, `next[0]` is 0.6 m/s. At the next sampling instant, call `calculate()` with the new measurement and reference window.
 
-At each MPC step the planner starts with a zero-increment anchor. Each RSS round constructs the convex steering constraints, applies wheel speed limits and solves the stage-structured QCQP. The subproblem includes a separate regularization term $\rho\sum_k\lVert u_k-\hat u_k\rVert^2$ with default $\rho=0.01$. A finite control sequence supplies the next anchor. The requested final round supplies the result.
+- [Planner](include/rss/planner.hpp) chooses the task and runs two RSS rounds by default. The first round starts from zero increments. Each following round uses the preceding control sequence as its anchor.
+- [Backend](include/rss/detail/hpipm_backend.hpp) sets the initial state, prediction dynamics and tracking cost. Each round updates the steering constraints and the penalty for deviating from the anchor, then calls HPIPM with wheel speed limits.
+
+The result and the raw HPIPM status come from the final round. The default solver mode is `SPEED_ABS`. Each mode uses HPIPM's native settings. Hardware use requires independent verification of the motion and actuator commands.
 
 ## Build options
 
@@ -46,12 +50,3 @@ python -m pipeline.main --seed 0 --K 6 --algorithm proposed-3iter-cpp --tracking
 | `RSS_NATIVE_DEPENDENCY_DIR` | [HPIPM-patched](HPIPM-patched/README.md) | Matching headers, libraries, solver object and runtime |
 
 The C ABI and the caller must use the same horizon. Keep `libwinpthread-1.dll` beside `rss_cpp_bridge.dll`. CMake copies the runtime when linking the target.
-
-## Result semantics
-
-- `planner.executionDiagnostics().usable` reports the availability of a finite final result. Check it before reading a command.
-- `planner.diagnostics()[i].status` is the HPIPM status for round `i`. `allIterationsSolved()` reports whether all requested rounds returned SUCCESS.
-- `planner.velocity()` exposes the next body velocity. `controlSequence()` and `stateSequence()` expose the horizon buffers.
-- A numerical result alone does not establish physical feasibility. Validate the actuator interface and command limits independently for hardware use.
-
-See [the interface guide](docs/user-guide.md) for the output layout, object lifetime, status codes and timing boundaries.

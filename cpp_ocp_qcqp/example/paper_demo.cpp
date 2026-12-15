@@ -59,25 +59,11 @@ int main(int argc, char** argv)
         // Stationary world-frame target [x, y, yaw].
         for (auto& row : reference) std::copy_n(current_pose_world, 3, row);
     }
-    // The demo requests three RSS rounds. Omit the last argument for the default two.
-    planner.calculate(current_pose_world, reference, current_body_velocity, 3);
-
-    // First predicted body velocity [vx, vy, yaw_rate]. The pointer remains
-    // valid until planner is destroyed and is updated by the next call.
+    const int status = planner.calculate(current_pose_world, reference, current_body_velocity);
     const double* velocity = planner.velocity();
-    const auto& execution = planner.executionDiagnostics();
     std::cout << "{\"tracking_mode\":\""
               << (config.tracking_mode == rss::TrackingMode::Velocity ? "velocity" : "position")
-              << "\",\"native_state_dimension\":" << planner.nativeStateDimension()
-              << ",\"usable\":" << (execution.usable ? "true" : "false")
-              << ",\"hpipm_status\":" << execution.status
-              << ",\"body_velocity\":[" << velocity[0] << ',' << velocity[1] << ',' << velocity[2] << ']'
-              << ",\"native_nx\":[";
-    const auto& dimensions = planner.nativeDimensions();
-    for (int k = 0; k <= kHorizon; ++k) {
-        if (k) std::cout << ',';
-        std::cout << dimensions.nx[k];
-    }
-    std::cout << "]}\n";
-    return execution.usable ? 0 : 1;
+              << "\",\"hpipm_status\":" << status
+              << ",\"body_velocity\":[" << velocity[0] << ',' << velocity[1] << ',' << velocity[2] << "]}\n";
+    return 0;
 }

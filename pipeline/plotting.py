@@ -20,7 +20,7 @@ matplotlib.rcParams.update({
     'mathtext.fontset': 'stix',         # Times 风格数学字体 (用于 $u_{v_x}$ 等标签)
 })
 
-from pipeline.params import AlgorithmParams   # noqa: E402
+from pipeline.params import AlgorithmParams, CPP_ALGORITHM_NAMES   # noqa: E402
 from pipeline.simulator import SimResult      # noqa: E402
 from pipeline.metrics import wrap_angle       # noqa: E402
 
@@ -133,19 +133,21 @@ def plot_results(result: SimResult, params: AlgorithmParams,
         files.append(f)
 
     # ================= 5. 求解时长 =================
-    if result.solveTimes.size > 0:
+    cpp = result.algorithm in CPP_ALGORITHM_NAMES
+    times = result.algorithmStepTimes if cpp else result.solveTimes
+    median_key = 'medianAlgorithmStepTime' if cpp else 'medianSolveTime'
+    if times.size > 0:
         fig, ax = plt.subplots(figsize=(5, 3))
-        ax.plot(t, result.solveTimes, '.-', color=SLANCL_1148[3],
-                linewidth=1.0, markersize=4, label='Per-step solve time')
-        if metrics is not None and metrics.get('medianSolveTime') is not None:
-            med = metrics.get('medianSolveTime')
-            if med == med:   # not NaN
-                ax.axhline(med, linestyle='--', color=SLANCL_1148[1],
-                           linewidth=1.5,
-                           label=f'Median (post warm-up) = {med:.4f} s')
+        ax.plot(t, times, '.-', color=SLANCL_1148[3], linewidth=1.0, markersize=4,
+                label='Planner.calculate' if cpp else 'Per-step solve time')
+        med = (metrics or {}).get(median_key)
+        if med is not None and np.isfinite(med):
+            label = 'Median' if cpp else 'Median (post warm-up)'
+            ax.axhline(med, linestyle='--', color=SLANCL_1148[1],
+                       linewidth=1.5, label=f'{label} = {med:.4f} s')
         ax.set_xlabel('Time (s)')
-        ax.set_ylabel('Solve time (s)')
-        ax.set_title('Per-step Solver Time')
+        ax.set_ylabel('Planner time (s)' if cpp else 'Solve time (s)')
+        ax.set_title('Planner.calculate Time per Step' if cpp else 'Per-step Solver Time')
         ax.legend(fontsize=8)
         ax.grid(True)
         f = out_dir / f'solve_times_{tag}.png'

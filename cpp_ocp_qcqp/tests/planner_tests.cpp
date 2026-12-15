@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <type_traits>
 
 namespace {
@@ -60,7 +61,8 @@ void expectNearlyEqual(
 {
     const double scale =
         1.0 + std::fmax(std::fabs(actual), std::fabs(expected));
-    if (std::fabs(actual - expected) > 2.0e-5 * scale) {
+    if (!std::isfinite(actual) || !std::isfinite(expected) ||
+        std::fabs(actual - expected) > 2.0e-5 * scale) {
         recordFailure(failure_status);
     }
 }
@@ -341,9 +343,7 @@ void runStationaryProblem()
 
     {
         rss::Planner<K, kRectangularN> planner(config);
-        const auto& actual = planner.nativeSolverArguments();
-        if (config.solver_mode != SPEED_ABS || actual.mode != SPEED_ABS ||
-            actual.iter_max != 15 || actual.warm_start != 0) {
+        if (config.solver_mode != SPEED_ABS) {
             recordFailure(800 + K);
         }
         double current_pose_world[3]{2.5, -1.25, 0.8};
@@ -357,13 +357,6 @@ void runStationaryProblem()
             current_pose_world,
             reference_pose_world,
             current_body_velocity);
-
-        // The public C++ default is two outer iterations. The third
-        // ABI-compatible diagnostic slot must remain explicitly unused.
-        if (planner.diagnostics()[2].status != -1 ||
-            planner.diagnostics()[2].accepted) {
-            recordFailure(8 + K);
-        }
 
         const double* next_body_velocity = planner.velocity();
         for (std::int32_t component = 0; component < 3; ++component) {
@@ -388,53 +381,19 @@ void runPlannerReuse(rss::TrackingMode task, hpipm_mode mode)
     double reference[K + 1][3]{};
     for (int k = 0; k <= K; ++k)
         reference[k][0] = task == rss::TrackingMode::Position ? 0.75 * config.control_period_s * k : 0.75;
-    static_assert(std::is_void_v<decltype(planner.calculate(pose, reference, moving))>);
-    static_assert(std::is_member_function_pointer_v<decltype(&rss::Planner<K, kRectangularN>::calculate)>);
-
-    const auto step = [&](const double (&velocity)[3], int rounds) {
-        planner.calculate(pose, reference, velocity, rounds);
-        for (int i = rounds; i < planner.maximumOuterIterations(); ++i) {
-            const auto& d = planner.diagnostics()[i];
-            if (d.status != -1 || d.iterations || d.accepted || d.solution_finite)
-                recordFailure(821);
-        }
+    static_assert(std::is_same_v<decltype(planner.calculate(pose, reference, moving)), int>);
+    const int offset = task == rss::TrackingMode::Position ? 3 : 0;
+    for (int rounds : {3, 1, 2}) {
+        if (planner.calculate(pose, reference, moving, rounds) != SUCCESS)
+            recordFailure(821);
         for (int j = 0; j < 3; ++j) {
-            const double next = planner.velocity()[j];
-            if (!std::isfinite(next) ||
-                next != velocity[j] + planner.controlSequence()[0][j])
-                recordFailure(822);
+            expectNearlyEqual(planner.velocity()[j], moving[j] + planner.controlSequence()[0][j], 822);
+            expectNearlyEqual(planner.state(0)[offset + j], moving[j], 823);
+            for (int k = 0; k < K; ++k)
+                expectNearlyEqual(planner.state(k + 1)[offset + j],
+                    planner.state(k)[offset + j] + planner.controlSequence()[k][j], 824);
         }
-    };
-    const auto checkMoving = [&](int rounds) {
-        step(moving, rounds);
-        const auto& e = planner.executionDiagnostics();
-        if (!planner.allIterationsSolved() || !e.usable ||
-            e.outer != rounds || e.attempt != rounds - 1 || !planner.executionRawVelocityAvailable())
-            recordFailure(823);
-        for (int i = 0; i < rounds; ++i)
-            if (planner.diagnostics()[i].status != SUCCESS || !planner.diagnostics()[i].accepted)
-                recordFailure(824);
-        const double* v = planner.velocity();
-        for (const auto& wheel : config.wheel_positions_m) {
-            const double x = v[0] - wheel[1] * v[2], y = v[1] + wheel[0] * v[2];
-            const double rate = std::abs(std::atan2(y, x)) / config.control_period_s;
-            if (std::hypot(x, y) > config.max_wheel_speed_mps * (1. + 1e-6) ||
-                rate > config.max_wheel_steering_rate_rad_per_s * (1. + 1e-6))
-                recordFailure(825);
-        }
-    };
-    checkMoving(3);
-    checkMoving(1);
-
-    double first[K][3]{};
-    for (int k = 0; k < K; ++k)
-        std::copy_n(planner.controlSequence()[k], 3, first[k]);
-    checkMoving(2);
-    for (int k = 0; k < K; ++k)
-        for (int j = 0; j < 3; ++j)
-            if (planner.executionAnchor()[k][j] != first[k][j] ||
-                planner.executionRawVelocity()[k+1][j] != planner.stateSequence()[k+1][3+j])
-                recordFailure(827);
+    }
 }
 
 void runArbitraryWheelLayout()

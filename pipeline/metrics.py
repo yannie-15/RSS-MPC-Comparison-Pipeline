@@ -78,8 +78,6 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
             'J_total': float('nan'), 'trajectoryCost': float('nan'),
             'successRate': 0.0, 'validStepRate': 0.0,
             'rolloutCompletionRate': 0.0, 'rolloutCompleted': False,
-            'allSolverStepsStrict': False,
-            'allReturnedIncumbentsUsable': False,
             'originalConstraintSatisfied': False,
             'originalConstraintTolerance': (
                 physical_tolerances['wheel_excess_m_per_s']
@@ -105,8 +103,6 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
             'algorithmTimeFallbackToLegacySolveTime': algorithm_time_fallback,
             'maxWheelViol': 0.0, 'maxConeViol': 0.0,
             'cntWheelViol': 0, 'cntConeViol': 0,
-            'cntStrictIncumbent': 0, 'cntApproximateIncumbent': 0,
-            'cntNoneIncumbent': 0,
             'stageCosts': [],
             'windowMetrics6': _window_metrics_6(
                 np.zeros(0, dtype=float), np.zeros(0, dtype=float)),
@@ -343,12 +339,6 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
         metrics['stepConeMax'] = int(np.argmax(cone_viol)) + 1
         metrics['cntWheelViol'] = int(np.sum(wheel_viol > physical_tolerances['wheel_excess_m_per_s']))
         metrics['cntConeViol'] = int(np.sum(cone_viol > physical_tolerances['cone_excess_m2_per_s2']))
-        metrics['cntStrictIncumbent'] = sum(
-            1 for s in result.incumbentTypes if s == 'strict')
-        metrics['cntApproximateIncumbent'] = sum(
-            1 for s in result.incumbentTypes if s == 'approximate')
-        metrics['cntNoneIncumbent'] = sum(
-            1 for s in result.incumbentTypes if s == 'none')
     else:
         metrics['maxWheelViol'] = 0.0
         metrics['stepWheelMax'] = 0
@@ -356,29 +346,13 @@ def _compute_shared_metrics(result: SimResult, params: AlgorithmParams) -> dict:
         metrics['stepConeMax'] = 0
         metrics['cntWheelViol'] = 0
         metrics['cntConeViol'] = 0
-        metrics['cntStrictIncumbent'] = 0
-        metrics['cntApproximateIncumbent'] = 0
-        metrics['cntNoneIncumbent'] = 0
 
-    metrics['allSolverStepsStrict'] = bool(
-        metrics['rolloutCompleted'] and
-        metrics['cntStrictIncumbent'] == num_steps)
-    metrics['allReturnedIncumbentsUsable'] = bool(
-        metrics['rolloutCompleted'] and
-        metrics['cntNoneIncumbent'] == 0)
-    wheel_tol = physical_tolerances['wheel_excess_m_per_s']
-    cone_tol = physical_tolerances['cone_excess_m2_per_s2']
-    metrics['originalConstraintTolerance'] = wheel_tol if wheel_tol == cone_tol else None
-    metrics['originalConstraintSatisfied'] = bool(
-        metrics['rolloutCompleted'] and
-        metrics['maxWheelViol'] <= wheel_tol and
-        metrics['maxConeViol'] <= cone_tol)
     _add_execution_policy_metrics(metrics, result)
     return metrics
 
 
 def _add_execution_policy_metrics(metrics, result):
-    """Summarize recorded outcomes and offline violations in their own units."""
+    """Summarize final HPIPM status and offline actuator measurements."""
     tolerances = original_constraint_tolerances(result.algorithm)
     wheel_tol, cone_tol = (tolerances['wheel_excess_m_per_s'],
                            tolerances['cone_excess_m2_per_s2'])
@@ -396,30 +370,18 @@ def _add_execution_policy_metrics(metrics, result):
     metrics['cntConeViol'] = int(np.sum(cone > cone_tol))
     metrics['originalConstraintSatisfied'] = bool(metrics['rolloutCompleted'] and
         metrics['maxWheelViol'] <= wheel_tol and metrics['maxConeViol'] <= cone_tol)
-    # C++ selects the requested final round. Report every HPIPM attempt,
-    # including failed steps, separately from outputs used by the simulator.
+    # The C++ ABI reports one raw HPIPM status per step, including failed outputs.
     attempts = result.stepDiagnostics
-    diagnostics = attempts[:result.solvedCount]
-    selected = [d['native_execution'] for d in diagnostics
-                if isinstance(d.get('native_execution'), dict)]
-    optimized = [e for e in selected if e.get('kind') in (1, 2)]
-    statuses = [status for d in attempts for status in
-                d.get('iterations', {}).get('hpipm_status', [])]
+    statuses = [d['hpipm_status'] for d in attempts if 'hpipm_status' in d]
     metrics.update(
-        executionPolicy=next((d['execution_policy'] for d in attempts if 'execution_policy' in d), None),
+        executionPolicy='last_round',
         executionChecksPerformed=False, executionChecksPassed=None,
         constraintMetricScope='offline_executed_trajectory',
         realizedActuatorChecksComplete=False, realizedActuatorConstraintsSatisfied=None,
         realizedWheelSpeedConstraintSatisfied=None, realizedSteeringRateConstraintSatisfied=None,
+        hpipmStatusScope='last_round',
         hpipmStatusCounts=dict(Counter(map(str, statuses))),
-        selectedHpipmStatusCounts=dict(Counter(str(e['status']) for e in optimized)),
-        optimizedControlStepCount=len(optimized),
-        selectedSolverSuccessOptimizedStepCount=sum(e['status'] == 0 for e in optimized),
-        selectedNonzeroStatusOptimizedStepCount=sum(e['status'] != 0 for e in optimized),
-        validatedFallbackStepCount=0,
-        unavailableStepCount=sum(bool(d.get('step_failed')) for d in attempts),
-        allSolverStepsStrict=bool(metrics['rolloutCompleted'] and len(diagnostics) == result.solvedCount
-                                  and all(d.get('all_outer_solved') is True for d in diagnostics)))
+        unavailableStepCount=sum(bool(d.get('step_failed')) for d in attempts))
     if (not result.solvedCount or wheel.size != result.solvedCount or cone.size != result.solvedCount
             or not np.isfinite(wheel).all() or not np.isfinite(cone).all()):
         metrics['originalConstraintSatisfied'] = None

@@ -44,8 +44,6 @@ class SimResult:
     iterations: np.ndarray = None       # (M,) 真实 solver 调用数
     stepFailed: np.ndarray = None       # (M,) bool
     stepFinite: np.ndarray = None       # (M,) bool
-    stepApproximate: np.ndarray = None  # (M,) bool
-    incumbentTypes: List[str] = field(default_factory=list)
     wheelViolPerStep: np.ndarray = None  # (M,) 原始轮速约束违反
     coneViolPerStep: np.ndarray = None   # (M,) 原始转向锥约束违反
     stageCosts: np.ndarray = None        # (M,) incoming-u 逐步实际执行代价
@@ -122,14 +120,6 @@ def simulate(trajectory: Trajectory, algorithm: str,
     if control_fn is None:
         bridge_init_start = time.perf_counter()
         if algorithm in CPP_ALGORITHMS:
-            expected_outer_iterations = (
-                CPP_ALGORITHM_OUTER_ITERATIONS[algorithm])
-            if int(params.max_iter) != expected_outer_iterations:
-                raise ValueError(
-                    f'{algorithm} requires --iters '
-                    f'{expected_outer_iterations}; received '
-                    f'{params.max_iter}. Use the entry whose name matches '
-                    'the requested refinement count.')
             from pipeline.cpp_algorithm import CppAlgorithmBridge
             bridge = CppAlgorithmBridge(
                 trajectory, params, verbose=verbose)
@@ -168,11 +158,9 @@ def simulate(trajectory: Trajectory, algorithm: str,
     stepIterations = np.zeros(num_steps, dtype=np.int64)
     stepFinite = np.ones(num_steps, dtype=bool)
     stepFailed = np.zeros(num_steps, dtype=bool)
-    stepApproximate = np.zeros(num_steps, dtype=bool)
     stepSolverCallCount = np.zeros(num_steps, dtype=np.int64)
     stepWheelViol = np.zeros(num_steps)
     stepConeViol = np.zeros(num_steps)
-    stepIncumbentType: List[str] = [''] * num_steps
     stepDiagnostics: List[dict] = []
 
     success = True
@@ -234,7 +222,7 @@ def simulate(trajectory: Trajectory, algorithm: str,
             u = u_full[:, 0]
             if (not diagnostics.get('step_failed')
                     and not all(np.isfinite(a).all() for a in (u_full, world_velocity, body_velocity))):
-                diagnostics.update(step_failed=True, incumbent_type='none',
+                diagnostics.update(step_failed=True,
                                    failure_reason='Nonfinite C++ control or velocity')
             solve_time = float(diagnostics.get('total_solve_time', float('nan')))
             algorithm_step_time = float(diagnostics.get(
@@ -253,12 +241,9 @@ def simulate(trajectory: Trajectory, algorithm: str,
                 step_timing_callback({
                     'step': int(k),
                     'algorithm_step_time_s': algorithm_step_time,
-                    'legacy_solver_core_time_s': solve_time,
                     'solver_call_count': iter_num,
                     'step_failed': bool(diagnostics.get(
                         'step_failed', False)),
-                    'step_approximate': bool(diagnostics.get(
-                        'step_approximate', False)),
                     'algorithm_time_source': diagnostics.get(
                         'algorithm_time_source'),
                     'algorithm_time_scope': diagnostics.get(
@@ -266,12 +251,6 @@ def simulate(trajectory: Trajectory, algorithm: str,
                 })
 
             stepDiagnostics.append(diagnostics)
-
-            # ---- 记录末轮输出状态 ----
-            if 'incumbent_type' in diagnostics:
-                stepIncumbentType[k - 1] = diagnostics['incumbent_type']
-            if diagnostics.get('step_approximate', False):
-                stepApproximate[k - 1] = True
 
             # ---- 缺少数值结果时终止仿真 ----
             if diagnostics.get('step_failed', False):
@@ -337,8 +316,6 @@ def simulate(trajectory: Trajectory, algorithm: str,
                     'backend': 'cpp-ctypes',
                     'step': int(k),
                     'step_failed': True,
-                    'step_approximate': False,
-                    'incumbent_type': 'none',
                     'failure_reason': failure_reason,
                     'exception_type': type(exc).__name__,
                     'exception_traceback': traceback.format_exc(),
@@ -393,10 +370,8 @@ def simulate(trajectory: Trajectory, algorithm: str,
         stepIterations = stepIterations[:0]
         stepFinite = stepFinite[:0]
         stepFailed = stepFailed[:0]
-        stepApproximate = stepApproximate[:0]
         stepWheelViol = stepWheelViol[:0]
         stepConeViol = stepConeViol[:0]
-        stepIncumbentType = []
     else:
         states = states[:, :solved_count + 1]
         worldVelocities = worldVelocities[:, :solved_count]
@@ -409,10 +384,8 @@ def simulate(trajectory: Trajectory, algorithm: str,
         stepIterations = stepIterations[:solved_count]
         stepFinite = stepFinite[:solved_count]
         stepFailed = stepFailed[:solved_count]
-        stepApproximate = stepApproximate[:solved_count]
         stepWheelViol = stepWheelViol[:solved_count]
         stepConeViol = stepConeViol[:solved_count]
-        stepIncumbentType = stepIncumbentType[:solved_count]
 
     n_valid_steps = int(np.sum(~stepFailed)) if solved_count > 0 else 0
 
@@ -434,8 +407,6 @@ def simulate(trajectory: Trajectory, algorithm: str,
         iterations=stepIterations,
         stepFailed=stepFailed,
         stepFinite=stepFinite,
-        stepApproximate=stepApproximate,
-        incumbentTypes=stepIncumbentType,
         wheelViolPerStep=stepWheelViol,
         coneViolPerStep=stepConeViol,
         stepDiagnostics=stepDiagnostics,

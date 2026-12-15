@@ -6,10 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "rss/detail/coordinate_shift.hpp"
-#include "rss/detail/solution.hpp"
-#include "rss/detail/inspection.hpp"
-
 extern "C" {
 #include <hpipm_common.h>
 #include <hpipm_d_ocp_qcqp.h>
@@ -18,15 +14,14 @@ extern "C" {
 #include <hpipm_d_ocp_qcqp_sol.h>
 }
 
-namespace rss::detail {
+namespace rss {
+namespace detail {
 
 template<int K, int N, int NX>
-class HpipmBackend : public BackendInspection<HpipmBackend<K, N, NX>, K> {
-    friend class BackendInspection<HpipmBackend<K, N, NX>, K>;
-
+class HpipmBackend {
+    static_assert(NX == 3 || NX == 6);
     static constexpr int kMaximumConstraints = 3 * N;
     static constexpr int kVelocityOffset = NX - 3;
-    static constexpr int kCompatibilityOffset = 6 - NX;
 
 public:
     HpipmBackend(
@@ -50,44 +45,24 @@ public:
         const double (&reference)[K + 1][3],
         const double (&current_body_velocity)[3]);
 
-    void solveConvexSubproblem(
-        const double (&anchor)[K][3],
-        double (&u)[K][3],
-        double (&x)[K + 1][6],
-        SolverIterationDiagnostics& diagnostics);
+    int solveConvexSubproblem(const double (&anchor)[K][3], double (&u)[K][3]);
 
-    void invalidateStep() noexcept
-    {
-        for (auto& v : output_.velocity)
-            std::fill_n(v, 3, std::numeric_limits<double>::quiet_NaN());
-        reference_objective_constant_ = 0.;
-    }
+    const double* state(int stage) const noexcept { return x_[stage]; }
 
 private:
-    void prepareVelocityMpcStep(
-        const double (&current_pose_world)[3],
-        const double (&reference_body_velocity)[K + 1][3],
-        const double (&current_body_velocity)[3]);
-
-    void prepareCommonMpcStep(
-        const double (&current_pose_world)[3],
-        const double (&reference_pose_world)[K + 1][3],
-        const double (&current_body_velocity)[3]);
-
     void writeSteeringConstraintValues(
         const double* anchor_velocity,
         const double* next_anchor_velocity,
         int first_constraint);
 
-    Solution<K, NX> output_;
-    int outer_{};
     double control_period_s_{};
     double max_wheel_speed_mps_{};
     double max_wheel_steering_rate_rad_per_s_{};
     double proximal_weight_{};
-    double reference_objective_constant_{};
+    const double (*state_cost_)[3];
     const double (*wheel_positions_m_)[2]{};
     double cycle_body_velocity_[3]{};
+    double x_[K + 1][NX]{};
 
     d_ocp_qcqp_dim dimension_{};
     d_ocp_qcqp problem_{};
@@ -106,8 +81,6 @@ private:
     double qq_[NX * kMaximumConstraints]{};
     double rq_[3 * kMaximumConstraints]{};
     double uq_[kMaximumConstraints]{};
-
-    double zero_control_state_[K + 1][6]{};
 };
 
 template<int K, int N, int NX>
@@ -120,12 +93,12 @@ HpipmBackend<K, N, NX>::HpipmBackend(
     double max_wheel_steering_rate_rad_per_s,
     double proximal_weight,
     hpipm_mode solver_mode)
-    : output_(state_cost, control_cost),
-      control_period_s_(control_period_s),
+    : control_period_s_(control_period_s),
       max_wheel_speed_mps_(max_wheel_speed_mps),
       max_wheel_steering_rate_rad_per_s_(
           max_wheel_steering_rate_rad_per_s),
       proximal_weight_(proximal_weight),
+      state_cost_(state_cost),
       wheel_positions_m_(wheel_positions_m)
 {
     // OCP QCQP dimensions.
@@ -159,9 +132,7 @@ HpipmBackend<K, N, NX>::HpipmBackend(
             quadratic_constraints,
             &dimension_);
         d_ocp_qcqp_dim_set_ns(stage, 0, &dimension_);
-        // Match the reference Python implementation: x0 is fixed with
-        // identical lbx/ubx values, not HPIPM's separate box-equality list.
-        // The latter changes the reduction path for QCQPs and is not needed.
+        // Equal lower and upper bounds fix the initial state.
         d_ocp_qcqp_dim_set_nbxe(stage, 0, &dimension_);
         d_ocp_qcqp_dim_set_nbue(stage, 0, &dimension_);
         d_ocp_qcqp_dim_set_nge(stage, 0, &dimension_);
@@ -430,24 +401,9 @@ void HpipmBackend<K, N, NX>::prepareMpcStep(
     const double (&reference)[K + 1][3],
     const double (&current_body_velocity)[3])
 {
-    if constexpr (NX == 3)
-        prepareVelocityMpcStep(current_pose_world, reference, current_body_velocity);
-    else
-        prepareCommonMpcStep(current_pose_world, reference, current_body_velocity);
-}
-
-template<int K, int N, int NX>
-void HpipmBackend<K, N, NX>::prepareCommonMpcStep(
-    const double (&current_pose_world)[3],
-    const double (&reference_pose_world)[K + 1][3],
-    const double (&current_body_velocity)[3])
-{
-    outer_ = 0;
     std::copy_n(current_body_velocity, 3, cycle_body_velocity_);
 
-    // F: x0 is fixed by the unchanged initial-state boxes. Therefore the
-    // exact first-step two-sided cone is linear in u0 and is implied by
-    // the retained RSS conservative quadratic inequalities.
+    // With x0 fixed, the first steering cone is linear in u0.
     constexpr int first_step_rows = 2 * N;
     double first_step_C[first_step_rows * NX]{};
     double first_step_D[first_step_rows * 3]{};
@@ -463,9 +419,8 @@ void HpipmBackend<K, N, NX>::prepareCommonMpcStep(
         const double wy = wheel_positions_m_[wheel][1];
         const double ax = current_body_velocity[0] - wy * current_body_velocity[2];
         const double ay = current_body_velocity[1] + wx * current_body_velocity[2];
-        const double speed = std::hypot(ax, ay);
         const double speed_squared = ax * ax + ay * ay;
-        const bool enabled = std::isfinite(speed) && speed > 1.0e-12 && std::isfinite(speed_squared) && speed_squared > 0.0;
+        const bool enabled = std::hypot(ax, ay) > 1.0e-12;
         for (int side = 0; side < 2; ++side) {
             const int row = 2 * wheel + side;
             const double sign = side == 0 ? 1.0 : -1.0;
@@ -488,94 +443,47 @@ void HpipmBackend<K, N, NX>::prepareCommonMpcStep(
     d_ocp_qcqp_set_lg_mask(0, first_step_lower_mask, &problem_);
     d_ocp_qcqp_set_ug_mask(0, first_step_mask, &problem_);
 
-    // x_s = [world-frame pose error; body-frame velocity].
-    double A[6 * 6]{};
-    for (int index = 0; index < 6; ++index) {
-        A[index + 6 * index] = 1.0F;
-    }
-
-    const double yaw = current_pose_world[2];
-    const double cosine = std::cos(yaw);
-    const double sine = std::sin(yaw);
-    A[0 + 6 * 3] = cosine * control_period_s_;
-    A[0 + 6 * 4] = -sine * control_period_s_;
-    A[1 + 6 * 3] = sine * control_period_s_;
-    A[1 + 6 * 4] = cosine * control_period_s_;
-    A[2 + 6 * 5] = control_period_s_;
-
-    double initial_state[6]{};
-    for (int component = 0; component < 3; ++component) {
-        initial_state[component] =
-            current_pose_world[component] -
-            reference_pose_world[0][component];
-        initial_state[component + 3] =
-            current_body_velocity[component];
-    }
-
-    // The zero-increment rollout defines the affine shift for HPIPM.
-    for (int component = 0; component < 6; ++component) {
-        zero_control_state_[0][component] = initial_state[component];
-    }
-    for (int stage = 0; stage < K; ++stage) {
-        double* next_state = zero_control_state_[stage + 1];
-        const double* state = zero_control_state_[stage];
-        for (int row = 0; row < 6; ++row) {
-            double value{};
-            for (int column = 0; column < 6; ++column) {
-                value += A[row + 6 * column] * state[column];
-            }
-            if (row < 3) {
-                value += reference_pose_world[stage][row] -
-                         reference_pose_world[stage + 1][row];
-            }
-            next_state[row] = value;
-        }
-    }
-
+    double initial_state[NX]{};
+    std::copy_n(current_body_velocity, 3, initial_state + kVelocityOffset);
     if constexpr (NX == 6) {
+        // P6 propagates pose error using the measured yaw for this MPC step.
+        for (int j = 0; j < 3; ++j)
+            initial_state[j] = current_pose_world[j] - reference[0][j];
+
+        double A[6 * 6]{};
+        for (int j = 0; j < 6; ++j) A[j + 6 * j] = 1.;
+        const double c = std::cos(current_pose_world[2]) * control_period_s_;
+        const double s = std::sin(current_pose_world[2]) * control_period_s_;
+        A[0 + 6 * 3] = c;
+        A[0 + 6 * 4] = -s;
+        A[1 + 6 * 3] = s;
+        A[1 + 6 * 4] = c;
+        A[2 + 6 * 5] = control_period_s_;
         for (int stage = 0; stage < K; ++stage) {
             double bias[6]{};
             for (int j = 0; j < 3; ++j)
-                bias[j] = reference_pose_world[stage][j] - reference_pose_world[stage + 1][j];
+                bias[j] = reference[stage][j] - reference[stage + 1][j];
             d_ocp_qcqp_set_A(stage, A, &problem_);
             d_ocp_qcqp_set_b(stage, bias, &problem_);
         }
-    }
-    d_ocp_qcqp_set_lbx(0, initial_state + kCompatibilityOffset, &problem_);
-    d_ocp_qcqp_set_ubx(0, initial_state + kCompatibilityOffset, &problem_);
-}
-
-template<int K, int N, int NX>
-void HpipmBackend<K, N, NX>::prepareVelocityMpcStep(
-    const double (&current_pose_world)[3],
-    const double (&reference_body_velocity)[K + 1][3],
-    const double (&current_body_velocity)[3])
-{
-    // The original pose is only needed for the compatibility output.
-    const double internal_pose_origin[K + 1][3]{};
-    prepareCommonMpcStep(current_pose_world, internal_pose_origin, current_body_velocity);
-    reference_objective_constant_ = 0.;
-    for (int stage = 1; stage <= K; ++stage) {
-        std::copy_n(reference_body_velocity[stage], 3, output_.velocity_reference[stage]);
-        double gradient[NX]{};
-        for (int row = 0; row < 3; ++row) {
-            for (int column = 0; column < 3; ++column) {
-                gradient[row + kVelocityOffset] -= 2. * output_.Q[row][column] *
-                    reference_body_velocity[stage][column];
-                reference_objective_constant_ += reference_body_velocity[stage][row] *
-                    output_.Q[row][column] * reference_body_velocity[stage][column];
-            }
+    } else {
+        // V3 has fixed dynamics. Its reference enters the linear cost term.
+        for (int stage = 1; stage <= K; ++stage) {
+            double gradient[3]{};
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    gradient[i] -= 2. * state_cost_[i][j] * reference[stage][j];
+            d_ocp_qcqp_set_q(stage, gradient, &problem_);
         }
-        d_ocp_qcqp_set_q(stage, gradient, &problem_);
     }
+    d_ocp_qcqp_set_lbx(0, initial_state, &problem_);
+    d_ocp_qcqp_set_ubx(0, initial_state, &problem_);
 }
 
 template<int K, int N, int NX>
-void HpipmBackend<K, N, NX>::solveConvexSubproblem(
+int HpipmBackend<K, N, NX>::solveConvexSubproblem(
     const double (&anchor)[K][3],
-    double (&u)[K][3],
-    double (&x)[K + 1][6],
-    SolverIterationDiagnostics& diagnostics)
+    double (&u)[K][3])
 {
     // Runtime cost: proximal linear term around the current anchor.
     for (int stage = 0; stage < K; ++stage) {
@@ -633,26 +541,14 @@ void HpipmBackend<K, N, NX>::solveConvexSubproblem(
     d_ocp_qcqp_ipm_ws_create(
         &dimension_, &argument_, &workspace_, workspace_memory_);
 
-    CoordinateShift<K, N, NX> shift;
-    const double offset = shift.apply(dimension_, problem_, zero_control_state_, ++outer_);
-    const double elapsed = measureSeconds([&] {
-        d_ocp_qcqp_ipm_solve(&problem_, &solution_, &argument_, &workspace_);
-    });
-    shift.restore(dimension_, problem_, solution_);
-    recordSolverDiagnostics(workspace_, anchor, proximal_weight_, reference_objective_constant_,
-                            offset, elapsed, diagnostics);
-
+    d_ocp_qcqp_ipm_solve(&problem_, &solution_, &argument_, &workspace_);
+    int status;
+    d_ocp_qcqp_ipm_get_status(&workspace_, &status);
     for (int stage = 0; stage < K; ++stage)
         d_ocp_qcqp_sol_get_u(stage, &solution_, u[stage]);
-    if constexpr (NX == 6) {
-        for (int stage = 0; stage <= K; ++stage)
-            d_ocp_qcqp_sol_get_x(stage, &solution_, x[stage]);
-    } else {
-        for (int stage = 0; stage <= K; ++stage)
-            d_ocp_qcqp_sol_get_x(stage, &solution_, output_.velocity[stage]);
-        output_.composeVelocityState(zero_control_state_[0], control_period_s_, x);
-    }
-    output_.record(anchor, u, x, proximal_weight_, diagnostics);
+    for (int stage = 0; stage <= K; ++stage)
+        d_ocp_qcqp_sol_get_x(stage, &solution_, x_[stage]);
+    return status;
 }
 
 template<int K, int N, int NX>
@@ -665,6 +561,7 @@ HpipmBackend<K, N, NX>::~HpipmBackend()
     delete[] dimension_memory_;
 }
 
-}  // namespace rss::detail
+}  // namespace detail
+}  // namespace rss
 
 #endif  // RSS_DETAIL_HPIPM_BACKEND_HPP
