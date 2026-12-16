@@ -130,8 +130,7 @@ void calculateDenseReference(
     const float (&anchor_control)[3],
     SteeringConstraintReference& result)
 {
-    // This is the old pipeline expression, kept only as an independent test
-    // oracle: M=H^T H, U=R_i H, T=(I+R_i)H.
+    // Independent constraint oracle using M=H^T H, U=R_i H and T=(I+R_i)H.
     const float wheel_map[2][3]{
         {1.0F, 0.0F, -wheel_y},
         {0.0F, 1.0F, wheel_x},
@@ -264,7 +263,7 @@ void sparseWheelPosition(
     float& wheel_x,
     float& wheel_y)
 {
-    // Pipeline order: (+x,+y), (-x,+y), (-x,-y), (+x,-y).
+    // Wheel order: (+x,+y), (-x,+y), (-x,-y), (+x,-y).
     const float x_sign[4]{1.0F, -1.0F, -1.0F, 1.0F};
     const float y_sign[4]{1.0F, 1.0F, -1.0F, -1.0F};
     wheel_x = x_sign[wheel] * half_wheelbase;

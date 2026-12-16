@@ -1,4 +1,0 @@
-numpy>=1.24
-matplotlib>=3.7
-h5py>=3.8
-# Optional: scipy for --integrator ode45 (Euler is the default).

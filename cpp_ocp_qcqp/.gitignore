@@ -1,7 +1,3 @@
 /build*/
 /cmake-build*/
 /*.obj
-/current_release.json
-__pycache__/
-*.pyc
-
