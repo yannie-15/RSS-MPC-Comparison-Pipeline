@@ -1,14 +1,34 @@
 # RSS 规划器用户手册
 
-[构建与运行](../README.md) · [配置与单步调用](#配置与单步调用) · [参考窗口](#参考窗口) · [嵌入式检查](#cortex-m4f-编译与链接检查)
+每个采样周期调用一次 `calculate()`，再用 `velocity()` 读取下一步的车体速度 `[vx, vy, ω]`。先根据上层提供的参考量选择规划器。
+
+| 你希望底盘怎样运动 | 使用的规划器 | 每行参考数据 |
+| --- | --- | --- |
+| 沿指定轨迹行驶，并纠正位置和航向偏差 | [`rss::PositionPlanner<K, N>`](../include/rss/position_planner.hpp)（P6） | 世界系 `[x, y, yaw]`，单位 m、m、rad |
+| 跟随给定的前进、侧移和转动速度 | [`rss::VelocityPlanner<K, N>`](../include/rss/velocity_planner.hpp)（V3） | 车体系 `[vx, vy, ω]`，单位 m/s、m/s、rad/s |
+
+例如，底盘起点偏离路径 10 cm，后续体速度和航向都与参考完全一致，这 10 cm 的偏移仍会保留。要主动回到路径上，选 P6。
+
+[运行仓库示例](../README.md#在-windows-上运行单步示例) · [接入自己的项目](#配置与单步调用) · [参考窗口](#参考窗口) · [读取结果](#读取结果) · [参数表](#机器人参数)
 
 ## 配置与单步调用
 
-选择规划器时，先确定上层提供的参考量。P6 跟踪机器人应到达的位置和航向，V3 跟踪机器人应具有的纵向、横向和转动速度。初始航向相同时，机器人从两个位置执行相同的体速度序列，会保留原有的位置偏差。需要纠正位置偏差时，使用 P6。
+`K` 是预测步数，`N` 是车轮数。四轮示例的采样周期为 10 ms，预测 20 步。把 `cpp_ocp_qcqp/` 放在应用的 `CMakeLists.txt` 和 `main.cpp` 旁边。
 
-### 一个完整的 C++17 示例
+**CMakeLists.txt**
 
-下面的程序给两个规划器相同的初始位姿和速度。P6 的参考沿世界系 x 轴前进，V3 的参考在前进中逐渐增加角速度。各自打印一次计算得到的下一步体速度。只使用一个任务时，包含对应的头文件并创建该规划器即可。
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(rss_app LANGUAGES C CXX)
+
+add_subdirectory(cpp_ocp_qcqp)
+add_executable(rss_app main.cpp)
+target_link_libraries(rss_app PRIVATE rss_ocp_qcqp)
+```
+
+**main.cpp**
+
+两种任务从相同的测量值出发。P6 的目标是沿世界系 x 轴直行，V3 的目标是保持前进速度并逐渐增大角速度。实际应用只需包含所选规划器的头文件并创建对应实例。
 
 ```cpp
 #include "rss/position_planner.hpp"
@@ -23,7 +43,7 @@ int main()
         {{ 0.3275F,  0.1675F}, {-0.3275F,  0.1675F},
          {-0.3275F, -0.1675F}, { 0.3275F, -0.1675F}}
     };
-    cfg.max_wheel_speed_mps = 5.0F;
+    cfg.max_wheel_speed_mps = 5.F;
     cfg.max_wheel_steering_rate_rad_per_s = 15.707963F;
     for (int j = 0; j < 3; ++j) {
         cfg.Q[j][j] = j < 2 ? 30.F : 1.F;
@@ -32,8 +52,9 @@ int main()
 
     rss::PositionPlanner<K, N> p6(cfg);
     rss::VelocityPlanner<K, N> v3(cfg);
+
     const float pose[3]{0.F, 0.F, 0.F};
-    const float body_velocity[3]{0.6F, 0.F, 0.F};
+    const float measured[3]{0.6F, 0.F, 0.F};
     float pose_ref[K + 1][3]{};
     float velocity_ref[K + 1][3]{};
     for (int k = 0; k <= K; ++k) {
@@ -43,8 +64,8 @@ int main()
         velocity_ref[k][2] = 1.5F * t;
     }
 
-    p6.calculate(pose, pose_ref, body_velocity);
-    v3.calculate(pose, velocity_ref, body_velocity);
+    p6.calculate(pose, pose_ref, measured);
+    v3.calculate(pose, velocity_ref, measured);
     const float* p = p6.velocity();
     const float* v = v3.velocity();
     std::cout << "P6 " << p[0] << ' ' << p[1] << ' ' << p[2] << '\n';
@@ -52,62 +73,59 @@ int main()
 }
 ```
 
-在仓库的 [CMake 项目](../CMakeLists.txt) 中，应用目标链接 `rss_ocp_qcqp` 即可获得头文件路径和求解库。参考 [paper_demo.cpp](../example/paper_demo.cpp) 及其构建目标 `rss_ocp_qcqp_demo`。
+在 Windows 上，将 MinGW-w64 UCRT64、CMake 和 Ninja 加入 `PATH`，从应用目录运行以下命令。
 
-### 预测步数与迭代轮数
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target rss_app
+./build/rss_app.exe
+```
 
-用模板参数 `<K, N>` 指定预测步数和车轮数。例如，`rss::PositionPlanner<20, 4>` 为四轮底盘预测 20 步。每次调用 `calculate()` 时可以用第四个参数指定 RSS 迭代轮数，默认 2 轮。每一轮都优化同一个预测窗口。
-
-仓库的四轮示例使用 CMake 配置项 `RSS_CPP_PREDICTION_HORIZON` 指定 K，默认值为 20。同一个应用可以实例化多种尺寸的规划器。
-
-### RobotConfig 参数
-
-[位置头文件](../include/rss/position_planner.hpp) 和 [速度头文件](../include/rss/velocity_planner.hpp) 各自提供 `rss::RobotConfig<N>`。可单独包含任一头文件，也可像上面的示例一样同时包含，用同一份四轮配置构造两个规划器。
-
-| 字段 | 含义 | 示例值 |
-| --- | --- | --- |
-| `control_period_s` | 相邻采样时刻的间隔，单位 s | 0.01 |
-| `wheel_positions_m[i]` | 车体坐标系下第 i 个轮心相对旋转中心的 `[x, y]`，单位 m | 第一轮为 `[0.3275, 0.1675]` |
-| `max_wheel_speed_mps` | 单轮线速度上限，单位 m/s | 5 |
-| `max_wheel_steering_rate_rad_per_s` | 单轮转向角速率上限，单位 rad/s | 约 5π |
-| `Q` | P6 位姿误差权重，顺序为 x、y、航向 | diag(30, 30, 1) |
-| `Q_v` | V3 速度误差权重，顺序为 vx、vy、ω | 默认单位矩阵 |
-| `R` | 每步体速度增量的权重 | diag(0.3, 0.3, 0.3) |
-| `proximal_weight` | 每轮 RSS 控制序列相对锚点的正则化权重 | 默认 0.01 |
-
-`Q`、`Q_v`、`R` 均为 3×3 对称半正定矩阵。直接创建 `rss::RobotConfig<N> cfg{};` 时，`Q` 和 `R` 初值为零，按任务填写所需权重及机器人参数。V3 的单位权重可作为调试起点。
-
-**配置的生命周期要覆盖规划器。** C++ 规划器持有配置引用，在构造时分配 HPIPM 工作区并写入固定矩阵。让配置在使用期间保持原值，跨控制周期复用同一规划器。每套参数对应一个独立的规划器实例。
+运行后会打印两行。P6 的下一步体速度约为 `[0.6, 0, 0]`，V3 约为 `[0.6, 0, 0.015]`。V3 的第三个数是 10 ms 后的角速度，单位为 rad/s。
 
 ## 参考窗口
 
-以本次测量时间为 `t0`，采样周期为 `dt`，预测步数为 `K`。每次调用 `calculate()` 都传入三个数组。
+每个周期更新三个输入数组。接口按固定尺寸的数组引用接收参数。若数据来自动态容器，先复制到下表对应的数组中。
 
-| 参数 | C++ 形状 | 含义 |
+| 参数 | 类型 | 填入的数据 |
 | --- | --- | --- |
-| `pose` | `float[3]` | 当前世界系 `[x, y, yaw]`，单位 m、m、rad。V3 的预测使用体速度 |
-| `reference` | `float[K+1][3]` | 第 k 行对应 `t0 + k × dt`。P6 填世界系位姿，V3 填车体系速度 |
-| `body_velocity` | `float[3]` | 当前实测 `[vx, vy, ω]`，单位 m/s、m/s、rad/s |
+| `pose` | `float[3]` | 当前世界系位姿。V3 保留这个参数，传入全零数组即可 |
+| `reference` | `float[K+1][3]` | 从当前时刻开始，按采样时间排列的 K+1 行参考 |
+| `measured` | `float[3]` | 当前实测体速度 `[vx, vy, ω]`，两种任务都需要 |
 
-当 K 为 20、dt 为 10 ms 时，窗口有 21 行。第 0 行对应当前时刻，第 1 行对应 10 ms 后，第 20 行对应 200 ms 后。第一个控制增量连接当前速度和第 1 步速度。
+**第 0 行是现在，第 1 行是下一步。** 本例中每组参考都有 21 行。
 
-- **P6** 用当前位姿减去第 0 行参考得到初始误差。航向参考使用连续的弧度值。跨越 ±π 时先展开角度，保持相邻采样点连续。
-- **V3** 将第 1 至 K 步预测体速度逐行对齐第 1 至 K 行速度参考。若原始数据是世界系速度，先选定参考航向 ψ，并在每个采样时刻计算 `vx = cos(ψ)·vx_world + sin(ψ)·vy_world`、`vy = −sin(ψ)·vx_world + cos(ψ)·vy_world`，角速度沿用原值。
+| 行号 | 相对当前时间 | P6 的 `pose_ref` | V3 的 `velocity_ref` |
+| --- | --- | --- | --- |
+| 0 | 0 ms | `[0, 0, 0]` | `[0.6, 0, 0]` |
+| 1 | 10 ms | `[0.006, 0, 0]` | `[0.6, 0, 0.015]` |
+| 20 | 200 ms | `[0.12, 0, 0]` | `[0.6, 0, 0.3]` |
 
-`calculate()` 返回 `void`。每个新周期从全零速度增量开始，每轮把本轮控制序列用作下一轮锚点。计算过程见[模型与约束](architecture.md)。
+P6 用实测位姿减去第 0 行参考得到初始误差。航向使用连续的弧度值，跨越 ±π 时先展开角度。V3 用 `measured` 作为初始速度，依次跟踪第 1 至 K 行参考。
 
-`velocity()` 指向规划器内部的三个 `float`，其值为当前体速度加末轮第一组速度增量。每个控制周期读入新的测量值和参考窗口，再调用一次 `calculate()`。需要保存本步结果时，在下一次调用或对象销毁前复制这三个值。
+若上层提供世界系平移速度，按每行的参考航向 ψ 转到车体系。纵向速度为 `cos(ψ)·vx_world + sin(ψ)·vy_world`，横向速度为 `−sin(ψ)·vx_world + cos(ψ)·vy_world`，角速度沿用原值。
 
-## Cortex-M4F 编译与链接检查
+## 读取结果
 
-将 Arm GNU Toolchain、CMake 和 Ninja 加入 `PATH`，使用带 newlib-nano 的工具链。在仓库根目录执行以下命令。
+`calculate()` 返回 `void`。可用第四个参数指定 RSS 迭代轮数，例如 `p6.calculate(pose, pose_ref, measured, 3)`。默认 2 轮，每轮优化同一段参考。请传正整数，传入 0 或负数会跳过求解，输出保持当前体速度。
 
-```powershell
-cmake -S cpp_ocp_qcqp -B cpp_ocp_qcqp/build/m4f-check -G Ninja "-DCMAKE_TOOLCHAIN_FILE=cmake/cortex-m4f.cmake" -DCMAKE_BUILD_TYPE=Release
-cmake --build cpp_ocp_qcqp/build/m4f-check --parallel 4
-arm-none-eabi-size cpp_ocp_qcqp/build/m4f-check/rss_position_link_check cpp_ocp_qcqp/build/m4f-check/rss_velocity_link_check
-```
+`velocity()` 给出**下一步体速度**，等于实测体速度加上末轮求得的第一组增量。输出指针指向规划器内部的三个 `float`。需要保留本步结果时，在下次调用或对象销毁前复制这三个值。
 
-[工具链配置](../cmake/cortex-m4f.cmake) 使用 Cortex-M4、FPv4-SP-D16 和 hard-float ABI。[两个链接目标](../tests/embedded_link.cpp) 分别实例化 P6 和 V3，采用通用运行库桩。`arm-none-eabi-size` 给出静态段大小。评估 RAM 时还需计入 HPIPM 动态缓冲区、构造时的临时数组和调用栈。
+进入下一个采样周期时，复用已有的规划器，读取新的测量值，将参考窗口向前移动一行并补上新的末行。模型和迭代过程见[计算流程与公式](architecture.md)。
 
-**实机接入前**，在目标板上验证启动代码、驱动、内存峰值和最坏计算时间。控制系统还须独立核验输出数值、原始物理约束、预测动力学及下一步执行器指令。
+## 机器人参数
+
+在构造规划器前填好 `rss::RobotConfig<N>`。规划器持有该对象的引用，使用期间应保持配置有效、内容固定。参数变化时，用新配置重新构造规划器。
+
+| 字段 | 含义 | 上例取值 |
+| --- | --- | --- |
+| `control_period_s` | 采样周期，单位 s | 0.01 |
+| `wheel_positions_m[i]` | 第 i 个轮心相对旋转中心的车体系坐标，单位 m | 第一个轮心为 `[0.3275, 0.1675]` |
+| `max_wheel_speed_mps` | 单轮线速度上限，单位 m/s | 5 |
+| `max_wheel_steering_rate_rad_per_s` | 单轮转向角速率上限，单位 rad/s | 约 5π |
+| `Q` | P6 的 x、y、航向误差权重 | diag(30, 30, 1) |
+| `Q_v` | V3 的 vx、vy、ω 误差权重 | 默认单位矩阵 |
+| `R` | 三个体速度增量的权重 | diag(0.3, 0.3, 0.3) |
+| `proximal_weight` | 每轮相对锚点的正则项权重 | 默认 0.01 |
+
+`Q`、`Q_v`、`R` 应为 3×3 对称半正定矩阵。`RobotConfig` 中的 `Q` 和 `R` 默认都是零矩阵。上表中的轮位、限值与权重为示例配置，请按实际底盘和任务填写。

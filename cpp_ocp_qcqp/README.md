@@ -33,7 +33,7 @@ $env:Path = $savedPath
 ./cpp_ocp_qcqp/build/single/rss_ocp_qcqp_demo.exe --tracking-mode velocity
 ```
 
-程序输出一行 JSON。`body_velocity` 依次给出下一步的纵向速度、横向速度和角速度。位置示例让静止底盘保持当前位姿，对应的输出为
+程序输出一行 JSON。`body_velocity` 依次给出下一步的纵向速度、横向速度和角速度。位置示例让静止底盘保持当前位姿。
 
 ```json
 {"tracking_mode":"position","body_velocity":[0,0,0]}
@@ -41,8 +41,8 @@ $env:Path = $savedPath
 
 ## 接入 C++ 应用
 
-按任务包含 `rss/position_planner.hpp` 或 `rss/velocity_planner.hpp`。两个头文件可以共同使用。使用 CMake 时，在应用目标中链接 `rss_ocp_qcqp`。配置和实例化示例见[用户手册](docs/user-guide.md#配置与单步调用)。
+按任务包含 `rss/position_planner.hpp` 或 `rss/velocity_planner.hpp`。两个头文件可以共同使用。使用 CMake 时，在应用目标中链接 `rss_ocp_qcqp`。[用户手册](docs/user-guide.md#配置与单步调用)提供可直接编译的 `CMakeLists.txt` 和 `main.cpp`。
 
 [位置后端](include/rss/detail/position_backend.hpp) 和 [速度后端](include/rss/detail/velocity_backend.hpp) 分别准备预测模型、车轮约束和 HPIPM 工作区。配置对象应在规划器使用期间保持有效且内容固定。
 
-[单步示例](example/paper_demo.cpp) 对末轮输出的三个速度分量进行有限性检查。出现 NaN 或 Inf 时，程序将 `body_velocity` 写为 `null` 并返回 1。实机接入前须独立验证执行器指令、物理约束和实时性。
+[单步示例](example/paper_demo.cpp) 对末轮输出的三个速度分量进行有限性检查。出现 NaN 或 Inf 时，程序将 `body_velocity` 写为 `null` 并返回 1。

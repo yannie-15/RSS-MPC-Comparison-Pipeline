@@ -1,6 +1,6 @@
 # RSS 单精度规划器的嵌入式接入
 
-[配置与调用示例](../cpp_ocp_qcqp/docs/user-guide.md#配置与单步调用) · [模型与约束](../cpp_ocp_qcqp/docs/architecture.md) · [Cortex-M4F 构建命令](../cpp_ocp_qcqp/docs/user-guide.md#cortex-m4f-编译与链接检查)
+[配置与调用示例](../cpp_ocp_qcqp/docs/user-guide.md#配置与单步调用) · [模型与约束](../cpp_ocp_qcqp/docs/architecture.md)
 
 ## 选择规划器
 
@@ -61,9 +61,3 @@ void velocityStep(rss::VelocityPlanner<20, 4>& planner,
 | 运行栈和调用方存储 | 求解函数的局部数组、参考窗口、测量值、输出与任务栈 | 结合对象的实际放置位置测量栈峰值 |
 
 每轮求解都在已分配的缓冲区中重新初始化解和工作区。确定 K 和 N 后，应分别测量启动阶段与连续运行时的峰值，包含分配器开销，并为系统任务和中断留出余量。
-
-## Cortex-M4F 验证范围
-
-[交叉编译配置](../cpp_ocp_qcqp/cmake/cortex-m4f.cmake) 使用 Cortex-M4、FPv4-SP-D16、hard-float ABI 和 newlib-nano。[链接检查程序](../cpp_ocp_qcqp/tests/embedded_link.cpp) 分别实例化 P6 与 V3。两个目标使用通用系统调用桩，`arm-none-eabi-size` 报告静态段大小。
-
-板级工程需提供启动代码、链接脚本、堆栈和运行库支持。实机接入前，在目标板上测量最坏计算时间，独立核验输入、控制与预测状态的数值有效性、原始物理约束、初值和动力学一致性，以及下一步实际轮速与转向速率。
