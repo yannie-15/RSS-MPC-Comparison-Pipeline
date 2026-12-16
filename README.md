@@ -1,15 +1,90 @@
 # RSS 转向轮底盘运动规划器
 
-每个采样周期输入当前测量值和一段参考序列，规划器计算下一步车体速度 `[vx, vy, ω]`。根据上层提供的参考量选择一个规划器。
+给定底盘当前的运动状态和接下来一段时间的目标，规划器会计算**下一个采样时刻的车体速度** `[vx, vy, ω]`。其中 `vx` 是前进速度，`vy` 是横向速度，单位均为 m/s，`ω` 是角速度，单位为 rad/s。
 
-| 任务 | C++ 类型 | 每行参考数据 |
+## 1. 选择规划器
+
+假设底盘应该沿一条直线前进，当前速度已经达标，但车身位于目标线左侧 2 cm。你希望它接下来怎么走？
+
+| 你的目标 | 选择 | 每个采样时刻需要提供的参考 |
 | --- | --- | --- |
-| P6 沿指定轨迹行驶，纠正位置和航向偏差 | [`rss::PositionPlanner<K, N>`](cpp_ocp_qcqp/include/rss/position_planner.hpp) | 世界系位姿 `[x, y, yaw]`，单位 m、m、rad |
-| V3 跟随纵向、横向和转动速度指令 | [`rss::VelocityPlanner<K, N>`](cpp_ocp_qcqp/include/rss/velocity_planner.hpp) | 车体系速度 `[vx, vy, ω]`，单位 m/s、m/s、rad/s |
+| 一边前进，一边回到目标线上 | [`PositionPlanner<K, N>`](cpp_ocp_qcqp/include/rss/position_planner.hpp)（P6） | 世界系位姿 `[x, y, yaw]`，单位 m、m、rad |
+| 保持给定的前进、侧移和转动速度 | [`VelocityPlanner<K, N>`](cpp_ocp_qcqp/include/rss/velocity_planner.hpp)（V3） | 车体系速度 `[vx, vy, ω]`，单位 m/s、m/s、rad/s |
 
-## 接入 CMake
+P6 预测 **3 个位姿误差和 3 个速度分量**。V3 只预测 **3 个速度分量**。当速度已经符合指令时，V3 会继续沿当前方向行驶。
 
-将 `cpp_ocp_qcqp/` 放在应用的 `CMakeLists.txt` 和 `main.cpp` 旁。链接 `rss_ocp_qcqp` 即可使用 C++17 头文件和单精度 HPIPM 求解库。
+## 2. 配置底盘
+
+两个规划器的模板参数依次是预测步数 `K` 和车轮数 `N`。底盘参数填在 `rss::RobotConfig<N>` 中。
+
+下图是四轮底盘的俯视图。以旋转中心 O 为原点，车头方向为 +x，左侧为 +y，逆时针转动为正。
+
+```text
+                     +x
+                      ↑
+       0  ●───────────┼───────────●  3
+          │           │           │
+  +y  ←───┼───────────O           │
+          │                       │
+       1  ●───────────────────────●  2
+```
+
+`wheel_positions_m[i]` 填第 i 个轮心相对 O 的 `[x, y]`，单位为米。例如，左前轮在 O 前方 327.5 mm、左侧 167.5 mm，填 `{0.3275F, 0.1675F}`。图中 0、1、2、3 依次对应左前、左后、右后、右前。
+
+| 配置字段 | 如何填写 | 示例值 |
+| --- | --- | --- |
+| `control_period_s` | 两次控制更新之间的时间，单位 s | `0.01F` |
+| `max_wheel_speed_mps` | 单轮线速度上限，单位 m/s | `5.F` |
+| `max_wheel_steering_rate_rad_per_s` | 单轮转向角速率上限，单位 rad/s | `15.707963F` |
+| `Q` | P6 的 x、y、航向误差权重 | diag(30, 30, 1) |
+| `Q_v` | V3 的 vx、vy、ω 误差权重 | diag(1, 1, 1) |
+| `R` | 每一步的速度增量权重 | diag(0.3, 0.3, 0.3) |
+| `proximal_weight` | 每轮控制序列偏离当前锚点时的惩罚权重 | `0.01F` |
+
+`Q`、`Q_v` 和 `R` 都是 3×3 对称半正定矩阵。初次使用可以从对角矩阵开始。提高 `Q[1][1]` 会让 P6 更重视世界系 y 方向的位置误差，提高 `Q_v[1][1]` 会让 V3 更重视车体系横向速度误差。提高 `R` 的对应权重通常会让该分量的速度变化更平缓。
+
+默认构造时，`Q` 和 `R` 是零矩阵，`Q_v` 是单位矩阵。示例权重用于演示，请按底盘和任务选择实际参数。
+
+<a id="配置与调用"></a>
+
+## 3. 每个周期调用一次
+
+启动时创建配置和规划器，之后重复使用。规划器持有配置的引用，使用期间请保持配置有效且内容固定。
+
+```cpp
+planner.calculate(pose, reference, measured);
+const float* next = planner.velocity();
+```
+
+| 输入 | C++ 数组 | 数据来源 |
+| --- | --- | --- |
+| `pose` | `float[3]` | 定位系统给出的世界系位姿。V3 可传全零数组 |
+| `reference` | `float[K+1][3]` | 上层规划给出的位姿或速度序列，按时间先后排列 |
+| `measured` | `float[3]` | 里程计或状态估计器给出的当前实测体速度 |
+
+**预测步数 K 决定向前看多久。** 例如 `PositionPlanner<20, 4>` 为四轮底盘预测 20 步。采样周期为 10 ms 时，窗口覆盖 200 ms。加上当前时刻，一共要准备 21 行参考。
+
+| 调用时刻 | `reference[0]` | `reference[1]` | … | `reference[20]` |
+| --- | --- | --- | --- | --- |
+| 0 ms | 0 ms | 10 ms | … | 200 ms |
+| 10 ms | 10 ms | 20 ms | … | 210 ms |
+
+第 0 行预留给当前时刻，两个规划器都从第 1 行开始读取未来目标。P6 的航向参考应保持连续，跨越 ±π 时先展开角度。
+
+**RSS 轮数决定对同一个窗口求解几次。** 默认 2 轮，每轮使用单精度 HPIPM 的 `SPEED_ABS` 原生参数。要运行 3 轮，调用 `planner.calculate(pose, reference, measured, 3)`。
+
+**`next` 给出下一步体速度。** `calculate()` 返回 `void`，调用后用 `velocity()` 读取结果。规划器已将首步速度增量加到实测速度上。下一次调用会更新这三个值，需要保留时先复制。下个周期重新读取测量值，并将参考窗口向前移动一行。
+
+## 4. 运行四轮示例
+
+下面的程序用两帧测量数据演示开头的场景。两帧相隔 10 ms，车身始终在直线左侧 2 cm，车头朝世界系 +x 方向，实测前进速度为 0.6 m/s。P6 的目标是沿 `y = 0` 直行，V3 的目标是保持 `[0.6, 0, 0]`。
+
+<details>
+<summary>展开完整的 C++17 示例和编译命令</summary>
+
+把 `cpp_ocp_qcqp/`、`CMakeLists.txt` 和 `main.cpp` 放在同一目录下。示例同时创建两种规划器，实际接入时只需选择其中一种。
+
+**CMakeLists.txt**
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
@@ -19,9 +94,7 @@ add_executable(rss_app main.cpp)
 target_link_libraries(rss_app PRIVATE rss_ocp_qcqp)
 ```
 
-## 配置与调用
-
-`K` 是预测步数，`N` 是车轮数。下面的 `main.cpp` 用同一份四轮配置分别演示 P6 直行和 V3 转弯。实际接入时只需创建所选的规划器。
+**main.cpp**
 
 ```cpp
 #include "rss/position_planner.hpp"
@@ -30,10 +103,11 @@ target_link_libraries(rss_app PRIVATE rss_ocp_qcqp)
 
 int main()
 {
+    // Set up once.
     constexpr int K = 20, N = 4;
     rss::RobotConfig<N> cfg{
-        0.01F,  // control_period_s
-        {{ 0.3275F,  0.1675F}, {-0.3275F,  0.1675F},  // wheel_positions_m
+        0.01F,
+        {{ 0.3275F,  0.1675F}, {-0.3275F,  0.1675F},
          {-0.3275F, -0.1675F}, { 0.3275F, -0.1675F}}
     };
     cfg.max_wheel_speed_mps = 5.F;
@@ -45,69 +119,45 @@ int main()
     rss::PositionPlanner<K, N> p6(cfg);
     rss::VelocityPlanner<K, N> v3(cfg);
 
-    const float pose[3]{0.F, 0.F, 0.F};
-    const float measured[3]{0.6F, 0.F, 0.F};
-    float pose_ref[K + 1][3]{};
-    float velocity_ref[K + 1][3]{};
-    for (int k = 0; k <= K; ++k) {
-        const float t = k * cfg.control_period_s;
-        pose_ref[k][0] = 0.6F * t;
-        velocity_ref[k][0] = 0.6F;
-        velocity_ref[k][2] = 1.5F * t;
-    }
+    // Replay two measurements, 10 ms apart.
+    const float pose[2][3] = {{0.F, 0.02F, 0.F}, {0.006F, 0.02F, 0.F}};
+    const float measured[2][3] = {{0.6F, 0.F, 0.F}, {0.6F, 0.F, 0.F}};
+    for (int step = 0; step < 2; ++step) {
+        float pose_ref[K + 1][3]{};
+        float velocity_ref[K + 1][3]{};
+        for (int k = 0; k <= K; ++k) {
+            const float t = (step + k) * cfg.control_period_s;
+            pose_ref[k][0] = 0.6F * t;
+            velocity_ref[k][0] = 0.6F;
+        }
 
-    p6.calculate(pose, pose_ref, measured);
-    v3.calculate(pose, velocity_ref, measured);
-    const float* p = p6.velocity();
-    const float* v = v3.velocity();
-    std::cout << "P6 " << p[0] << ' ' << p[1] << ' ' << p[2] << '\n';
-    std::cout << "V3 " << v[0] << ' ' << v[1] << ' ' << v[2] << '\n';
+        p6.calculate(pose[step], pose_ref, measured[step]);
+        v3.calculate(pose[step], velocity_ref, measured[step]);
+        const float* p = p6.velocity();
+        const float* v = v3.velocity();
+        std::cout << "P6 " << p[0] << ' ' << p[1] << ' ' << p[2] << '\n';
+        std::cout << "V3 " << v[0] << ' ' << v[1] << ' ' << v[2] << '\n';
+    }
 }
 ```
 
-**启动时配置一次。** `control_period_s` 是采样周期，`wheel_positions_m` 的每行是一个轮心相对车体旋转中心的坐标 `[x, y]`（m）。按底盘参数填写轮速上限（m/s）和转向角速率上限（rad/s）。规划器持有 `cfg` 的引用，使用期间请保持配置对象有效且内容固定。
-
-| 权重 | 作用 | 默认值 |
-| --- | --- | --- |
-| `Q` | P6 的 x、y、航向误差 | 零矩阵 |
-| `Q_v` | V3 的 vx、vy、ω 误差 | 单位矩阵 |
-| `R` | 两种任务的体速度增量 | 零矩阵 |
-| `proximal_weight` | RSS 每轮相对锚点的正则项 | 0.01 |
-
-前三项均为 3×3 对称半正定矩阵。示例给 `Q` 和 `R` 设置了对角权重，`Q_v` 使用默认值。
-
-**每个周期调用一次。** 复用规划器，更新实测值和参考窗口。
-
-1. `pose` 是当前世界系位姿，V3 可传全零数组。`measured` 是当前实测体速度。两者均为 `float[3]`。
-2. `pose_ref` 和 `velocity_ref` 的形状均为 `float[K+1][3]`。本例的 21 行中，第 0 行对应当前时刻，第 1 行对应 10 ms 后，第 20 行对应 200 ms 后。P6 用第 0 行计算初始误差，航向以弧度表示，跨越 ±π 时先展开角度。V3 从实测速度出发，跟踪第 1 至 K 行。
-3. `calculate()` 默认执行两轮 RSS，每轮采用 HPIPM 的 `SPEED_ABS` 原生参数。第四个参数可指定正整数轮数，例如 `p6.calculate(pose, pose_ref, measured, 3)`。
-4. `velocity()` 给出下一步体速度，等于实测体速度加上末轮的首步增量。指针指向规划器内部的三个 `float`，下次计算会更新它们。需要留存时先复制。
-
-## 编译运行
-
-在 Windows 上将 MinGW-w64 UCRT64、CMake 和 Ninja 加入 `PATH`。从应用目录运行以下命令。
+在 Windows 上将 MinGW-w64 UCRT64、CMake 和 Ninja 加入 `PATH`，从应用目录运行以下命令。
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target rss_app
+cmake --build build --target rss_app --parallel 4
 ./build/rss_app.exe
-```
-
-本例中，P6 的下一步体速度约为 `[0.6, 0, 0]`，V3 约为 `[0.6, 0, 0.015]`。最后一个分量是角速度，单位 rad/s。
-
-<details>
-<summary>直接运行仓库自带的单步示例</summary>
-
-在仓库根目录打开 PowerShell，编译并运行 [paper_demo.cpp](cpp_ocp_qcqp/example/paper_demo.cpp)。
-
-```powershell
-cmake -S cpp_ocp_qcqp -B build -G Ninja -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel 4
-ctest --test-dir build --output-on-failure
-./build/rss_ocp_qcqp_demo.exe --tracking-mode position
-./build/rss_ocp_qcqp_demo.exe --tracking-mode velocity
 ```
 
 </details>
 
-[计算流程与公式](cpp_ocp_qcqp/docs/architecture.md) · [嵌入式接入与内存估算](docs/RSS-HPIPM_嵌入式_C++_架构_精简版.md)
+**看输出的第二个速度分量 `vy`。** 下表是第一帧的示例运行结果，数值保留四位小数。
+
+| 规划器 | vx (m/s) | vy (m/s) | ω (rad/s) | 如何理解 |
+| --- | ---: | ---: | ---: | --- |
+| P6 | 0.6120 | −0.0969 | 0.0000 | 负的横向速度表示向右修正，朝目标线移动 |
+| V3 | 0.6000 | 0.0000 | 0.0000 | 速度已符合指令，保持直行 |
+
+程序为两个规划器回放相同的输入。第二帧仍取自预设测量值。接入实际控制循环时，每帧使用新的传感器数据。规划输出用于后续控制决策，实际执行前需独立核验约束。
+
+[仓库单步示例](cpp_ocp_qcqp/example/paper_demo.cpp) · [Planner 和 Backend 怎么配合](cpp_ocp_qcqp/docs/planner-backend.md) · [计算流程与公式](cpp_ocp_qcqp/docs/architecture.md) · [内存估算](docs/RSS-HPIPM_嵌入式_C++_架构_精简版.md#估算目标板内存)
