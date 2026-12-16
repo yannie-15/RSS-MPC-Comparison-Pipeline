@@ -1,6 +1,6 @@
 # RSS 单精度规划器的嵌入式接入
 
-[配置与调用示例](../cpp_ocp_qcqp/docs/user-guide.md#配置与单步调用) · [模型与约束](../cpp_ocp_qcqp/docs/architecture.md)
+[配置与调用示例](../README.md#配置与调用) · [模型与约束](../cpp_ocp_qcqp/docs/architecture.md)
 
 ## 选择规划器
 
