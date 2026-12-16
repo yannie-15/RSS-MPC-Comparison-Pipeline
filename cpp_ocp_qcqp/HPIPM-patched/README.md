@@ -1,17 +1,12 @@
-# HPIPM and BLASFEO for Windows x64
+# HPIPM and BLASFEO
 
-This package supplies the native solver used by the RSS planner. The libraries target MinGW-w64 UCRT64 and the generic BLASFEO architecture. The [CMake target](../CMakeLists.txt) sets the compile definitions, link order and runtime location.
+The [CMake build](../cmake/SinglePrecision.cmake) extracts the HPIPM and BLASFEO archives under the build directory and compiles the single-precision OCP-QCQP solver with generic BLASFEO kernels. Both planners use the native `SPEED_ABS` parameters.
 
-| Path | Purpose |
+| Path | Contents |
 | --- | --- |
-| `include/` | Matching HPIPM and BLASFEO headers |
-| `lib/hpipm_ocp_qcqp_corrected.obj` | Patched OCP-QCQP implementation, linked before the static libraries |
-| `lib/libhpipm.a` | HPIPM solver library |
-| `lib/libblasfeo.a` | BLASFEO linear algebra kernels |
-| `runtime/libwinpthread-1.dll` | Threading runtime copied alongside each native target |
-| `source/` | HPIPM and BLASFEO source archives with build configuration and licenses |
-| `patches/` | Native solver patches and their combined diff |
+| `source/` | HPIPM and BLASFEO source archives, build configuration and licenses |
+| `runtime/libwinpthread-1.dll` | Threading runtime copied into the MinGW build directory |
+| `patches/` | Solver patch files and combined diff |
+| `include/` and `lib/` | Headers and prebuilt artifacts from the dependency package |
 
-[provenance.json](provenance.json) records upstream revisions, compiler inputs and SHA-256 digests. The patched OCP implementation and archives form a single link configuration. Use the complete package for both tracking modes.
-
-See [third-party notices](../licenses/README.md) for licensing details.
+[provenance.json](provenance.json) records the upstream revisions and SHA-256 digests of the packaged files. See [third-party notices](../licenses/README.md) for licensing details.

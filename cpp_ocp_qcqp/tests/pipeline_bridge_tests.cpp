@@ -1,25 +1,31 @@
 #include "rss/pipeline_bridge.h"
 
+#include <algorithm>
 #include <cmath>
+#include <iostream>
+#include <limits>
 
 namespace {
 
-bool nearlyEqual(double actual, double expected, double tolerance = 2.0e-4)
+// Unit-test budget for accumulated FP32 roundoff in a short recurrence.
+// Log the actual residual separately. This comparison is never used for control.
+constexpr float kRoundoff = 8 * RSS_CPP_HORIZON * std::numeric_limits<float>::epsilon();
+bool nearlyEqual(float actual, float expected, float tolerance = 2.0e-4F)
 {
     return std::isfinite(actual) && std::isfinite(expected) &&
            std::fabs(actual - expected) <=
-           tolerance * (1.0 + std::fmax(std::fabs(actual), std::fabs(expected)));
+           tolerance * (1.0F + std::fmax(std::fabs(actual), std::fabs(expected)));
 }
 
 RssCppConfig paperConfig()
 {
     RssCppConfig config{};
     config.control_period_s = 0.01F;
-    const double positions[8]{
-        0.3275, 0.1675,
-        -0.3275, 0.1675,
-        -0.3275, -0.1675,
-        0.3275, -0.1675,
+    const float positions[8]{
+        0.3275F, 0.1675F,
+        -0.3275F, 0.1675F,
+        -0.3275F, -0.1675F,
+        0.3275F, -0.1675F,
     };
     for (int index = 0; index < 8; ++index) {
         config.wheel_positions_m[index] = positions[index];
@@ -45,43 +51,56 @@ int runBridgeTest()
         return 1;
 
     const RssCppConfig config = paperConfig();
-    void* handle = rss_cpp_create_with_tracking_mode(&config, 2, "speed_abs", "position", nullptr);
+    void* handle = rss_cpp_create_f32(&config, 2, "position", nullptr);
     if (!handle) return 2;
 
-    const double current[3]{0.05, 0.10, 0.0};
-    const double body_velocity[3]{0.5, 0.0, 0.0};
-    double reference[(RSS_CPP_HORIZON + 1) * 3]{};
+    const float current[3]{0.05F, 0.10F, 0.0F};
+    const float body_velocity[3]{0.5F, 0.0F, 0.0F};
+    float reference[(RSS_CPP_HORIZON + 1) * 3]{};
     for (int stage = 0; stage <= RSS_CPP_HORIZON; ++stage) {
-        reference[3 * stage] = current[0] + 0.0075 * static_cast<double>(stage);
+        reference[3 * stage] = current[0] + 0.0075F * static_cast<float>(stage);
         reference[3 * stage + 1] = current[1];
         reference[3 * stage + 2] = current[2];
     }
 
     RssCppResult result{};
+    if (rss_cpp_solve_velocity(handle, current, reference, body_velocity, &result) == 0) {
+        rss_cpp_destroy(handle);
+        return 4;
+    }
+    const float invalid_velocity[3]{std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F};
+    if (rss_cpp_solve(handle, current, reference, invalid_velocity, &result) == 0) {
+        rss_cpp_destroy(handle);
+        return 5;
+    }
     const int solve_status = rss_cpp_solve(
         handle, current, reference, body_velocity, &result);
     rss_cpp_destroy(handle);
-    if (solve_status != 0 || result.status < 0) return 3;
-    if (!(result.total_calculate_time_seconds >= 0.0)) return 8;
+    if (solve_status != 0 || result.status < 0 || result.rounds_completed != 2) return 3;
+    if (!(result.total_calculate_time_seconds >= 0.0F)) return 8;
 
-    const double cosine = std::cos(current[2]);
-    const double sine = std::sin(current[2]);
+    const float cosine = std::cos(current[2]);
+    const float sine = std::sin(current[2]);
     bool nonzero_control = false;
+    float max_residual = 0.0F;
     for (int stage = 0; stage < RSS_CPP_HORIZON; ++stage) {
-        const double* x = &result.x[6 * stage];
-        const double* next = &result.x[6 * (stage + 1)];
-        const double* u = &result.u[3 * stage];
+        const float* x = &result.x[6 * stage];
+        const float* next = &result.x[6 * (stage + 1)];
+        const float* u = &result.u[3 * stage];
         for (int component = 0; component < 3; ++component) {
-            if (std::fabs(u[component]) > 1.0e-6) {
+            if (std::fabs(u[component]) > 1.0e-6F) {
                 nonzero_control = true;
             }
-            if (!nearlyEqual(next[component + 3],
-                             x[component + 3] + u[component],
-                             1.0e-12)) {
+            const float expected = x[component + 3] + u[component];
+            const float residual = std::fabs(next[component + 3] - expected);
+            max_residual = std::max(max_residual, residual);
+            if (!nearlyEqual(next[component + 3], expected, kRoundoff)) {
+                std::cerr << "P6 stage " << stage << " component " << component
+                          << " residual " << residual << '\n';
                 return 10 + stage;
             }
         }
-        const double expected_error[3]{
+        const float expected_error[3]{
             x[0] + config.control_period_s *
                 (cosine * x[3] - sine * x[4]) +
                 reference[3 * stage] - reference[3 * (stage + 1)],
@@ -97,29 +116,39 @@ int runBridgeTest()
             }
         }
     }
+    std::cout << "P6 status " << result.status << " max velocity residual " << max_residual << '\n';
     if (RSS_CPP_HORIZON > 1 && !nonzero_control) {
         return 30;
     }
 
-    handle = rss_cpp_create_with_tracking_mode(&config, 2, "speed_abs", "velocity", nullptr);
+    handle = rss_cpp_create_f32(&config, 2, "velocity", nullptr);
     if (!handle) return 59;
-    double velocity_reference[(RSS_CPP_HORIZON + 1) * 3]{};
+    float velocity_reference[(RSS_CPP_HORIZON + 1) * 3]{};
     for (int stage = 0; stage <= RSS_CPP_HORIZON; ++stage)
-        velocity_reference[3 * stage] = 0.75;
+        velocity_reference[3 * stage] = 0.75F;
     RssCppResult output{};
     const int status = rss_cpp_solve_velocity(
         handle, current, velocity_reference, body_velocity, &output);
     rss_cpp_destroy(handle);
-    if (status != 0 || output.status < 0) return 60;
+    if (status != 0 || output.status < 0 || output.rounds_completed != 2) return 60;
 
+    max_residual = 0.0F;
     // V3 packs the native body velocity in consecutive three-component rows.
     for (int j = 0; j < 3; ++j) {
         if (!nearlyEqual(output.x[j], body_velocity[j])) return 61;
         for (int stage = 0; stage < RSS_CPP_HORIZON; ++stage) {
             const int i = 3 * stage + j;
-            if (!nearlyEqual(output.x[i + 3], output.x[i] + output.u[i])) return 62;
+            const float expected = output.x[i] + output.u[i];
+            const float residual = std::fabs(output.x[i + 3] - expected);
+            max_residual = std::max(max_residual, residual);
+            if (!nearlyEqual(output.x[i + 3], expected, kRoundoff)) {
+                std::cerr << "V3 stage " << stage << " component " << j
+                          << " residual " << residual << '\n';
+                return 62;
+            }
         }
     }
+    std::cout << "V3 status " << output.status << " max velocity residual " << max_residual << '\n';
     return 0;
 }
 

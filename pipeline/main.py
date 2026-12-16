@@ -1,10 +1,9 @@
 """C++ RSS 单场景运行器，默认 K=20、dt=0.01 s、两轮 RSS。
 
 python -m pipeline.main --seed 0 --tracking-mode position
-python -m pipeline.main --seed 0 --tracking-mode velocity --velocity-constant 0.5,0,0
+python -m pipeline.main --seed 0 --tracking-mode velocity
 
-仅提供 proposed-2iter-cpp 与 proposed-3iter-cpp 两个原生入口。seed=0
-使用内置场景；位置与速度参考分别处理，结果默认保存到 results/pipeline。
+种子 0 使用内置场景。位置任务使用世界系位姿参考，速度任务使用车体系速度参考。
 """
 
 import argparse
@@ -18,7 +17,6 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pipeline.params import (DT, AlgorithmParams, CostWeights, RunConfig,
-                             CPP_DEFAULT_HPIPM_MODE,
                              cpp_solver_settings, prediction_horizon)
 from pipeline.trajectory_generator import make_trajectory
 from pipeline.simulator import (simulate, ALGORITHMS, CPP_ALGORITHMS,
@@ -114,32 +112,11 @@ def _resolve_outer_iterations(algorithm: str, iters) -> int:
     return int(iters)
 
 
-def _resolve_hpipm_iteration_limit(algorithm: str, value) -> int:
-    """The solver reads the iteration budget from its HPIPM mode."""
-    algorithm = str(algorithm).lower()
-    if algorithm not in CPP_ALGORITHMS:
-        raise ValueError('Unsupported C++ algorithm')
-    if value is not None:
-        raise ValueError('C++ HPIPM uses the selected mode defaults; '
-                         '--hpipm-iter-max overrides are not supported')
-    return 0  # Reserved ABI slot, not a native HPIPM iteration limit.
-
-
-def _resolve_hpipm_mode(algorithm: str, value):
-    if str(algorithm).lower() not in CPP_ALGORITHMS:
-        raise ValueError('Unsupported C++ algorithm')
-    resolved = str(value or CPP_DEFAULT_HPIPM_MODE).lower()
-    if resolved not in ('robust', 'speed_abs', 'speed', 'balance'):
-        raise ValueError(f'不支持 C++ HPIPM 模式: {resolved}')
-    return resolved
-
-
 def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         out_root=None, verbose: bool = True,
         vimax: float = None, phidotmax: float = None,
         rho: list = None, integrator: str = 'euler',
         algorithm_warmup_calls: int = 0,
-        hpipm_iter_max: int = None, hpipm_mode: str = None,
         tracking_mode: str = 'position', velocity_constant=None,
         velocity_reference=None, q_velocity=None, r_control=None,
         steps: int = None) -> dict:
@@ -147,8 +124,7 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
 
     iters: proposed 算法的 SCP 外层迭代数 (每步 HPIPM 求解次数)。省略时
         `proposed-2iter-cpp` 自动取 2、`proposed-3iter-cpp` 自动取 3。
-    hpipm_mode: C++ 所选 HPIPM 模式（默认 speed_abs），完整采用该模式原生默认参数。
-    hpipm_iter_max: C++ 使用模式原生迭代上限。
+    C++ 使用单精度浮点和 SPEED_ABS 原生默认参数。
     vimax/phidotmax: 覆盖约束值 (轮速上限 m/s / 转向速率上限 rad/s);
         默认 None = 用场景值 (seed=0 即论文基准 5 / 5π).
     rho: 控制正则化 rho 序列; None = 各算法默认值, [v] = 常数,
@@ -163,21 +139,16 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         raise ValueError(f'不支持算法: {algorithm} (可用: {list(ALGORITHMS)})')
     K = prediction_horizon(algorithm, K)
     iters = _resolve_outer_iterations(algorithm, iters)
-    hpipm_iter_max = _resolve_hpipm_iteration_limit(
-        algorithm, hpipm_iter_max)
-    is_cpp_algo = algorithm in CPP_ALGORITHMS
     if tracking_mode not in ('position', 'velocity'):
         raise ValueError('tracking_mode must be position or velocity')
-    if tracking_mode == 'velocity' and not is_cpp_algo:
-        raise ValueError('Velocity tracking requires proposed-2iter-cpp or proposed-3iter-cpp')
     if tracking_mode == 'position' and any(v is not None for v in
             (velocity_constant, velocity_reference, q_velocity, r_control)):
         raise ValueError('Velocity reference/weights require --tracking-mode velocity')
-    hpipm_mode = _resolve_hpipm_mode(algorithm, hpipm_mode)
     backend = 'cpp-ctypes'
     if out_root is None:
         root = Path(__file__).resolve().parent.parent
-        out_root = root / 'results' / 'pipeline'
+        out_root = (root / 'test' / 'velocity_tracking' / 'runs' if tracking_mode == 'velocity'
+                    else root / 'results' / 'pipeline')
     out_root = Path(out_root)
     run_name = f'seed{seed_id}_K{K}'
     if tracking_mode == 'velocity':
@@ -194,10 +165,9 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         run_name += '_rho' + '_'.join(f'{v:g}' for v in rho)
     if integrator != 'euler':
         run_name += '_ode45'
-    if is_cpp_algo:
-        run_name += f'_hpipm_{hpipm_mode}_defaults'
+    run_name += '_hpipm_speed_abs_f32'
     run_dir = out_root / algorithm / run_name
-    if tracking_mode == 'velocity' and run_dir.exists():
+    if run_dir.exists():
         # Preserve all earlier attempts, including failed and unavailable runs.
         repeat = 2
         while run_dir.exists():
@@ -249,7 +219,7 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
         from pipeline.velocity_tracking import diagonal_weights
         diagonal_weights(weights)
     # Legacy numeric slots are unused; actual values come from native defaults.
-    solver_settings = cpp_solver_settings(hpipm_mode, integrator)
+    solver_settings = cpp_solver_settings(integrator=integrator)
     params = AlgorithmParams(K=K, dt=DT, max_iter=iters,
                              weights=weights, rho_schedule=rho_schedule,
                              vehicle=trajectory.vehicle,
@@ -393,12 +363,10 @@ def run(seed_id: int, algorithm: str, K: int = None, iters=None,
             'artifact_inclusive_runtime_s ends immediately before writing '
             'metrics.json and run_config.json; compilation is excluded'),
     }
-    if is_cpp_algo:
-        config_payload['run_info']['solver_parameter_policy'] = 'hpipm_mode_defaults'
-        config_payload['run_info']['execution_policy'] = first_diagnostic.get('execution_policy')
-        config_payload['run_info']['execution_checks_performed'] = first_diagnostic.get('execution_checks_performed')
-        config_payload['run_info']['legacy_solver_slots_are_unused_placeholders'] = [
-            'tol', 'iter_max', 'mu0', 'warm_start']
+    config_payload['run_info']['solver_parameter_policy'] = 'speed_abs_native_defaults'
+    config_payload['run_info']['solver_precision'] = 'float32'
+    config_payload['run_info']['execution_policy'] = first_diagnostic.get('execution_policy')
+    config_payload['run_info']['execution_checks_performed'] = first_diagnostic.get('execution_checks_performed')
     if result.backendSource is not None:
         config_payload['run_info']['backend_source'] = result.backendSource
     with open(run_dir / 'metrics.json', 'w', encoding='utf-8') as stream:
@@ -516,11 +484,6 @@ def main(argv=None):
                              'C++ 必须与所加载DLL的实际horizon一致')
     parser.add_argument('--iters', type=int, default=None,
                         help='RSS 外层轮数。默认按所选入口取 2 或 3，可显式指定其他轮数。')
-    parser.add_argument('--hpipm-iter-max', type=int, default=None,
-                        help=argparse.SUPPRESS)
-    parser.add_argument('--hpipm-mode', default=None,
-                        choices=['robust', 'speed_abs', 'speed', 'balance'],
-                        help='C++ HPIPM 模式（默认 speed_abs）；全部求解参数使用模式默认值')
     parser.add_argument('--vimax', type=float, default=None,
                         help='覆盖最大轮速约束 vimax (m/s); 默认用场景值 '
                              '(seed=0 为论文基准 5)')
@@ -540,12 +503,10 @@ def main(argv=None):
                         help=('正式闭环前用完全相同的第1步输入预热原生算法；'
                               '预热输出丢弃且不计入两个主时间指标'))
     parser.add_argument('--out', default=None,
-                        help='结果输出根目录 (默认 results/pipeline)')
+                        help='结果根目录，位置任务默认 results/pipeline，速度任务默认 test/velocity_tracking/runs')
     parser.add_argument('--quiet', action='store_true',
                         help='关闭算法 per-iteration 打印')
     args = parser.parse_args(argv)
-    if args.algorithm in CPP_ALGORITHMS and args.hpipm_iter_max is not None:
-        parser.error('C++ uses the selected HPIPM mode defaults; omit --hpipm-iter-max')
 
     # dt (tau) = 0.01 s
     integrator = args.integrator
@@ -555,11 +516,10 @@ def main(argv=None):
                   out_root=args.out, verbose=not args.quiet,
                   vimax=args.vimax, phidotmax=args.phidotmax, rho=args.rho,
                   integrator=integrator,
-                   algorithm_warmup_calls=args.algorithm_warmup_calls,
-                   hpipm_iter_max=args.hpipm_iter_max,
-                   hpipm_mode=args.hpipm_mode, tracking_mode=args.tracking_mode,
-                   velocity_constant=args.velocity_constant, velocity_reference=args.velocity_reference,
-                   q_velocity=args.q_velocity, r_control=args.r_control, steps=args.steps)
+                  algorithm_warmup_calls=args.algorithm_warmup_calls,
+                  tracking_mode=args.tracking_mode,
+                  velocity_constant=args.velocity_constant, velocity_reference=args.velocity_reference,
+                  q_velocity=args.q_velocity, r_control=args.r_control, steps=args.steps)
     if not outcome.get('success', False):
         # All available diagnostics/artifacts have already been persisted by
         # run(); the non-zero process status lets batch runners distinguish a

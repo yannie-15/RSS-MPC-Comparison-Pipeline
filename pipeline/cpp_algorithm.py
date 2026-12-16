@@ -20,18 +20,18 @@ from pipeline.dynamics import rotation_matrix
 
 
 WHEEL_COUNT = 4
-_DOUBLE_PTR = ctypes.POINTER(ctypes.c_double)
+_FLOAT_PTR = ctypes.POINTER(ctypes.c_float)
 
 
 class _RssCppConfig(ctypes.Structure):
     _fields_ = [
-        ('control_period_s', ctypes.c_double),
-        ('wheel_positions_m', ctypes.c_double * (WHEEL_COUNT * 2)),
-        ('q', ctypes.c_double * 9),
-        ('r', ctypes.c_double * 9),
-        ('max_wheel_speed_mps', ctypes.c_double),
-        ('max_wheel_steering_rate_rad_per_s', ctypes.c_double),
-        ('proximal_weight', ctypes.c_double),
+        ('control_period_s', ctypes.c_float),
+        ('wheel_positions_m', ctypes.c_float * (WHEEL_COUNT * 2)),
+        ('q', ctypes.c_float * 9),
+        ('r', ctypes.c_float * 9),
+        ('max_wheel_speed_mps', ctypes.c_float),
+        ('max_wheel_steering_rate_rad_per_s', ctypes.c_float),
+        ('proximal_weight', ctypes.c_float),
     ]
 
 
@@ -39,10 +39,11 @@ class _RssCppConfig(ctypes.Structure):
 def _result_type(horizon):
     class Result(ctypes.Structure):
         _fields_ = [
-            ('u', ctypes.c_double * (horizon * 3)),
-            ('x', ctypes.c_double * ((horizon + 1) * 6)),
+            ('u', ctypes.c_float * (horizon * 3)),
+            ('x', ctypes.c_float * ((horizon + 1) * 6)),
             ('status', ctypes.c_int32),
-            ('total_calculate_time_seconds', ctypes.c_double),
+            ('total_calculate_time_seconds', ctypes.c_float),
+            ('rounds_completed', ctypes.c_int32),
         ]
     return Result
 
@@ -62,8 +63,7 @@ def _candidate_library_paths(repo_root: Path) -> Iterable[Path]:
     else:
         name = 'librss_cpp_bridge.so'
 
-    yield project / 'build' / 'release' / name
-    yield project / 'build' / 'current' / name
+    yield project / 'build' / 'single' / name
 
 
 def _resolve_library(repo_root: Path, dll_path: Optional[os.PathLike]) -> Path:
@@ -83,7 +83,7 @@ def _resolve_library(repo_root: Path, dll_path: Optional[os.PathLike]) -> Path:
 
 
 def _fill_array(target, values) -> None:
-    flat = np.asarray(values, dtype=np.float64).reshape(-1)
+    flat = np.asarray(values, dtype=np.float32).reshape(-1)
     if len(target) != flat.size:
         raise ValueError(f'ABI array size mismatch: {flat.size} != {len(target)}')
     for index, value in enumerate(flat):
@@ -91,7 +91,7 @@ def _fill_array(target, values) -> None:
 
 
 def _weight_matrix(value):
-    matrix = np.asarray(value, dtype=np.float64)
+    matrix = np.asarray(value, dtype=np.float32)
     if matrix.shape == (3,):
         return np.diag(matrix)
     if matrix.shape != (3, 3):
@@ -112,7 +112,8 @@ class CppAlgorithmBridge:
             raise ValueError('C++ prediction horizon must be a positive integer')
         if params.vehicle.num_wheels != WHEEL_COUNT:
             raise ValueError(f'C++ bridge requires {WHEEL_COUNT} wheels')
-        self.solver_mode = str(params.solver.mode).lower()
+        if self.outer_iterations != params.max_iter or not 1 <= self.outer_iterations <= 2**31 - 1:
+            raise ValueError('C++ outer iterations must be a positive int32')
         self.tracking_mode = str(getattr(params, 'tracking_mode', 'position')).lower()
         if self.tracking_mode not in ('position', 'velocity'):
             raise ValueError('tracking_mode must be position or velocity')
@@ -134,7 +135,7 @@ class CppAlgorithmBridge:
         config.proximal_weight = rho[0]
         velocity_q = None
         if self.velocity_tracking:
-            velocity_q = (ctypes.c_double * 9)()
+            velocity_q = (ctypes.c_float * 9)()
             _fill_array(velocity_q, _weight_matrix(getattr(weights, 'q_velocity', (1., 1., 1.))))
 
         root = Path(repo_root).resolve() if repo_root else Path(__file__).resolve().parent.parent
@@ -144,20 +145,28 @@ class CppAlgorithmBridge:
         try:
             self._library = ctypes.CDLL(str(self.dll_path))
             self._bind_functions()
-            self._handle = self._library.rss_cpp_create_with_tracking_mode(
+            self._handle = self._library.rss_cpp_create_f32(
                 ctypes.byref(config), self.outer_iterations,
-                self.solver_mode.encode('ascii'), self.tracking_mode.encode('ascii'), velocity_q)
+                self.tracking_mode.encode('ascii'), velocity_q)
             if not self._handle:
                 raise RuntimeError(f'Cannot create C++ planner: {self._last_error()}')
         except Exception:
             self.close()
             raise
         if verbose:
-            print(f'[cpp_ctypes] Planner<{self.horizon},{WHEEL_COUNT}> ready: '
+            print(f'[cpp_ctypes] {self.tracking_mode} K={self.horizon} SPEED_ABS float32: '
                   f'{self.dll_path} (outer_iterations={self.outer_iterations})')
 
     def _bind_functions(self):
         lib = self._library
+        if not hasattr(lib, 'rss_cpp_create_f32'):
+            raise RuntimeError('C++ bridge ABI v4 required. Rebuild rss_cpp_bridge.')
+        lib.rss_cpp_abi_info_json.argtypes = []
+        lib.rss_cpp_abi_info_json.restype = ctypes.c_char_p
+        info = json.loads(lib.rss_cpp_abi_info_json())
+        if (info.get('schema_version') != 4 or info.get('scalar_type') != 'float32'
+                or info.get('hpipm_mode') != 'speed_abs'):
+            raise RuntimeError('C++ ABI v4 requires float32 and SPEED_ABS. Rebuild rss_cpp_bridge.')
         for getter in (lib.rss_cpp_horizon, lib.rss_cpp_wheel_count):
             getter.argtypes, getter.restype = [], ctypes.c_int32
         if (lib.rss_cpp_horizon(), lib.rss_cpp_wheel_count()) != (self.horizon, WHEEL_COUNT):
@@ -168,19 +177,15 @@ class CppAlgorithmBridge:
             getter.argtypes, getter.restype = [], ctypes.c_size_t
             if getter() != ctypes.sizeof(layout):
                 raise RuntimeError('C++ ABI size mismatch. Rebuild rss_cpp_bridge.')
-        lib.rss_cpp_abi_info_json.argtypes = []
-        lib.rss_cpp_abi_info_json.restype = ctypes.c_char_p
-        if json.loads(lib.rss_cpp_abi_info_json()).get('schema_version') != 3:
-            raise RuntimeError('C++ bridge ABI v3 required. Rebuild rss_cpp_bridge.')
-        lib.rss_cpp_create_with_tracking_mode.argtypes = [
+        lib.rss_cpp_create_f32.argtypes = [
             ctypes.POINTER(_RssCppConfig), ctypes.c_int32,
-            ctypes.c_char_p, ctypes.c_char_p, _DOUBLE_PTR]
-        lib.rss_cpp_create_with_tracking_mode.restype = ctypes.c_void_p
+            ctypes.c_char_p, _FLOAT_PTR]
+        lib.rss_cpp_create_f32.restype = ctypes.c_void_p
         lib.rss_cpp_destroy.argtypes = [ctypes.c_void_p]
         lib.rss_cpp_destroy.restype = None
         self._solve = lib.rss_cpp_solve_velocity if self.velocity_tracking else lib.rss_cpp_solve
-        self._solve.argtypes = [ctypes.c_void_p, _DOUBLE_PTR, _DOUBLE_PTR,
-                                _DOUBLE_PTR, ctypes.POINTER(self._result_type)]
+        self._solve.argtypes = [ctypes.c_void_p, _FLOAT_PTR, _FLOAT_PTR,
+                                _FLOAT_PTR, ctypes.POINTER(self._result_type)]
         self._solve.restype = ctypes.c_int32
         lib.rss_cpp_last_error.argtypes = []
         lib.rss_cpp_last_error.restype = ctypes.c_char_p
@@ -225,7 +230,7 @@ class CppAlgorithmBridge:
         if int(params.K) != self.horizon:
             raise ValueError('Call parameters have a different horizon from the live C++ handle')
 
-        path_array = np.asarray(reference_data, dtype=np.float64)
+        path_array = np.asarray(reference_data)
         if path_array.ndim != 2 or path_array.shape[0] != 3 or path_array.shape[1] == 0:
             raise ValueError(f'{self.tracking_mode} reference must have shape (3,N); got {path_array.shape}')
         if int(k) < 1:
@@ -236,32 +241,35 @@ class CppAlgorithmBridge:
             np.arange(int(k) - 1, int(k) - 1 + self.horizon + 1),
             path_array.shape[1] - 1)
         reference = np.ascontiguousarray(
-            path_array[:, indices].T, dtype=np.float64)
-        current = np.ascontiguousarray(state, dtype=np.float64).reshape(3)
+            path_array[:, indices].T, dtype=np.float32)
+        pose = np.asarray(state).reshape(3)
+        current = np.ascontiguousarray(pose, dtype=np.float32)
         initial_velocity = np.ascontiguousarray(
-            last_body_velocity, dtype=np.float64).reshape(3)
+            last_body_velocity, dtype=np.float32).reshape(3)
 
         result = self._result_type()
-        code = self._solve(self._handle, current.ctypes.data_as(_DOUBLE_PTR),
-                           reference.ctypes.data_as(_DOUBLE_PTR),
-                           initial_velocity.ctypes.data_as(_DOUBLE_PTR), ctypes.byref(result))
-        if code != 0:
+        code = self._solve(self._handle, current.ctypes.data_as(_FLOAT_PTR),
+                           reference.ctypes.data_as(_FLOAT_PTR),
+                           initial_velocity.ctypes.data_as(_FLOAT_PTR), ctypes.byref(result))
+        if code not in (0, -2):
             raise RuntimeError(f'C++ {self.tracking_mode} solve failed ({code}): {self._last_error()}')
 
         u = np.ctypeslib.as_array(result.u).reshape(self.horizon, 3).T
         # V3 fills a packed (K+1,3) prefix of the shared P6-sized buffer.
         x = np.ctypeslib.as_array(result.x)[:(self.horizon + 1) * self.nx].reshape(-1, self.nx)
         body_velocity = initial_velocity + u[:, 0]
-        world_velocity = rotation_matrix(float(current[2])) @ body_velocity
-        available = all(np.isfinite(a).all() for a in (u, x, body_velocity, world_velocity))
+        # The Python plant rotates the float32 command at its own measured yaw.
+        world_velocity = rotation_matrix(float(pose[2])) @ body_velocity
+        available = code == 0 and all(np.isfinite(a).all() for a in (u, x, body_velocity, world_velocity))
         diagnostics = {
             'backend': 'cpp-ctypes',
             'input_body_velocity': initial_velocity.tolist(),
             'native_state_dimension': self.nx,
             'hpipm_status': result.status,
-            'solver_call_count': self.outer_iterations,
+            'solver_call_count': result.rounds_completed,
             'algorithm_step_time_s': result.total_calculate_time_seconds,
-            'algorithm_time_source': 'C++ Planner.calculate',
+            'algorithm_time_source': 'C++ planner.calculate',
+            'effective_solver_settings': {'mode': 'speed_abs', 'precision': 'float32'},
             'execution_policy': 'last_round',
             'execution_checks_performed': False,
             'step_failed': not available,
@@ -270,7 +278,7 @@ class CppAlgorithmBridge:
             diagnostics['returned_u'] = u.tolist()
             diagnostics['solver_raw_nu' if self.velocity_tracking else 'returned_x'] = x.tolist()
         else:
-            diagnostics['failure_reason'] = 'No finite final-round C++ result'
+            diagnostics['failure_reason'] = 'No finite C++ result'
             u.fill(np.nan)
             body_velocity.fill(np.nan)
             world_velocity.fill(np.nan)

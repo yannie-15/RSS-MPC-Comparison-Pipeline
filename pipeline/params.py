@@ -6,7 +6,6 @@ import numpy as np
 # tau: 离散化步长 (论文 IV-A: 0.01 s), 固定常量
 DT = 0.01
 
-CPP_DEFAULT_HPIPM_MODE = 'speed_abs'
 CPP_DEFAULT_HORIZON = 20
 CPP_ALGORITHM_NAMES = ('proposed-2iter-cpp', 'proposed-3iter-cpp')
 NEXT_ACTUATOR_RELATIVE_FACTOR = 1.0 + 1e-6
@@ -83,20 +82,17 @@ class CostWeights:
 
 @dataclass
 class SolverSettings:
-    """HPIPM uses native defaults for the selected mode. Numeric slots are reserved."""
-    mode: str = CPP_DEFAULT_HPIPM_MODE
-    tol: float = 0.
-    iter_max: int = 0
-    mu0: float = 0.
-    warm_start: int = 0
+    """Single-precision HPIPM with native SPEED_ABS parameters."""
+    mode: str = field(default='speed_abs', init=False)
+    precision: str = field(default='float32', init=False)
     integrator: str = 'euler'
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def cpp_solver_settings(mode=None, integrator: str = 'euler') -> SolverSettings:
-    return SolverSettings(mode=str(mode or CPP_DEFAULT_HPIPM_MODE).lower(), integrator=integrator)
+def cpp_solver_settings(*, integrator: str = 'euler') -> SolverSettings:
+    return SolverSettings(integrator=integrator)
 
 
 @dataclass

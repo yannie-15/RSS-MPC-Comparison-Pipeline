@@ -5,3 +5,4 @@ results/
 cpp_ocp_qcqp/build*/
 cpp_ocp_qcqp/current_release.json
 *.log
+/test/velocity_tracking/runs/
