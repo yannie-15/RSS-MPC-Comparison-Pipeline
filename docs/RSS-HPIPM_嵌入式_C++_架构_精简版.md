@@ -19,7 +19,7 @@
 
 ## 每个采样周期调用一次
 
-下面两个函数分别接收已经构造好的规划器。输入的 `pose` 是当前世界系位姿，`measured` 是实测体速度。参考窗口的第 0 行对应测量时刻，第 20 行对应 20 个采样周期后。输出复制到调用方的 `next` 数组，供系统独立校验。
+下面两个函数分别接收已经构造好的规划器。只有 P6 需要当前世界系位姿 `pose`，两者都使用实测体速度 `measured`。参考窗口的第 0 行对应测量时刻，第 20 行对应 20 个采样周期后。输出复制到调用方的 `next` 数组，供系统独立校验。
 
 ```cpp
 #include "rss/position_planner.hpp"
@@ -35,18 +35,18 @@ void positionStep(rss::PositionPlanner<20, 4>& planner,
 }
 
 void velocityStep(rss::VelocityPlanner<20, 4>& planner,
-                  const float (&pose)[3], const float (&velocity_ref)[21][3],
+                  const float (&velocity_ref)[21][3],
                   const float (&measured)[3], float (&next)[3])
 {
-    planner.calculate(pose, velocity_ref, measured);
+    planner.calculate(velocity_ref, measured);
     std::copy_n(planner.velocity(), 3, next);
 }
 ```
 
-`calculate()` 的第四个参数指定 RSS 外层轮数，默认为 2。每轮都优化同一个预测窗口。
+`calculate()` 每次调用由后端固定执行两轮 RSS。每轮都优化同一个预测窗口。
 
 1. `prepareMpcStep()` 处理本周期输入。P6 根据实测航向构造旋转矩阵和位姿误差方程，V3 取参考窗口中第 1 到 K 行体速度。
-2. 规划器将 `u_[K][3]` 置零。首轮锚点对应全窗口保持当前体速度。
+2. 后端的 `solveRss()` 将 `u_[K][3]` 置零。首轮锚点对应全窗口保持当前体速度。
 3. 每轮 `solveConvexSubproblem()` 从当前增量序列递推锚点速度，更新目标和车轮约束，调用 `SPEED_ABS` 求解，并将本轮增量写回 `u_`。
 4. `velocity()` 返回指向规划器内部 `next_velocity_[3]` 的指针。三个分量等于实测体速度加末轮的 `u_[0]`，下一次调用会更新这块存储。
 
@@ -55,6 +55,7 @@ void velocityStep(rss::VelocityPlanner<20, 4>& planner,
 | 存储位置 | 内容 | 如何估算 |
 | --- | --- | --- |
 | 规划器对象 | `u_[K][3]`、`next_velocity_[3]`、后端和 HPIPM 结构体 | 用目标编译器的 `sizeof` 计算对象大小 |
+| V3 测速函数 | `velocity_source_` 存放可选的 `std::function` | 对象本身已计入 `sizeof`，绑定回调时还需核对额外的堆分配 |
 | 后端成员 | 锚点速度 `anchor_[K+1][3]`、约束线性项 `qq_`，以及 P6 的 `rotation_dt_`、`bias_` 或 V3 的 `reference_` | 已包含在规划器对象大小中 |
 | 常驻堆内存 | HPIPM 维度、问题、参数、解和工作区的 5 个缓冲区 | 构造时按对应的 `*_memsize()` 分配，跨周期复用 |
 | 初始化临时内存 | `setWheelHessians()` 组装固定二次项时分配的浮点数组 | 计入构造期间的堆峰值 |

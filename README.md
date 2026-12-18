@@ -52,15 +52,27 @@ P6 预测 **3 个位姿误差和 3 个速度分量**。V3 只预测 **3 个速�
 启动时创建配置和规划器，之后重复使用。规划器持有配置的引用，使用期间请保持配置有效且内容固定。
 
 ```cpp
-planner.calculate(pose, reference, measured);
-const float* next = planner.velocity();
+// P6 位置跟踪
+p6.calculate(pose, pose_ref, measured);
+const float* p6_next = p6.velocity();
+
+// V3 速度跟踪
+v3.calculate(velocity_ref, measured);
+const float* v3_next = v3.velocity();
 ```
 
 | 输入 | C++ 数组 | 数据来源 |
 | --- | --- | --- |
-| `pose` | `float[3]` | 定位系统给出的世界系位姿。V3 可传全零数组 |
-| `reference` | `float[K+1][3]` | 上层规划给出的位姿或速度序列，按时间先后排列 |
+| `pose` | `float[3]` | 仅 P6 需要定位系统给出的世界系位姿 |
+| `pose_ref` 或 `velocity_ref` | `float[K+1][3]` | 上层规划给出的位姿或速度序列，按时间先后排列 |
 | `measured` | `float[3]` | 里程计或状态估计器给出的当前实测体速度 |
+
+V3 也可以在构造时绑定测速函数 `readVelocity`。函数签名为 `void readVelocity(float (&v)[3])`，按 `[vx, vy, ω]` 写入实测值。每次调用 `calculate(velocity_ref)` 时读取一次，两轮 RSS 共用这次测量。
+
+```cpp
+rss::VelocityPlanner<20, 4> v3(cfg, readVelocity);  // 初始化时绑定
+v3.calculate(velocity_ref);                         // 每个周期传入速度序列
+```
 
 **预测步数 K 决定向前看多久。** 例如 `PositionPlanner<20, 4>` 为四轮底盘预测 20 步。采样周期为 10 ms 时，窗口覆盖 200 ms。加上当前时刻，一共要准备 21 行参考。
 
@@ -71,9 +83,9 @@ const float* next = planner.velocity();
 
 第 0 行预留给当前时刻，两个规划器都从第 1 行开始读取未来目标。P6 的航向参考应保持连续，跨越 ±π 时先展开角度。
 
-**RSS 轮数决定对同一个窗口求解几次。** 默认 2 轮，每轮使用单精度 HPIPM 的 `SPEED_ABS` 原生参数。要运行 3 轮，调用 `planner.calculate(pose, reference, measured, 3)`。
+**每次调用 `calculate()` 时，后端固定执行 2 轮 RSS。** 两轮优化同一个预测窗口，均使用单精度 HPIPM 的 `SPEED_ABS` 原生参数。
 
-**`next` 给出下一步体速度。** `calculate()` 返回 `void`，调用后用 `velocity()` 读取结果。规划器已将首步速度增量加到实测速度上。下一次调用会更新这三个值，需要保留时先复制。下个周期重新读取测量值，并将参考窗口向前移动一行。
+**`p6_next` 和 `v3_next` 分别给出下一步体速度。** `calculate()` 返回 `void`，调用后用 `velocity()` 读取结果。规划器已将首步速度增量加到实测速度上。下一次调用会更新这三个值，需要保留时先复制。下个周期重新读取测量值，并将参考窗口向前移动一行。
 
 ## 4. 运行四轮示例
 
@@ -132,7 +144,7 @@ int main()
         }
 
         p6.calculate(pose[step], pose_ref, measured[step]);
-        v3.calculate(pose[step], velocity_ref, measured[step]);
+        v3.calculate(velocity_ref, measured[step]);
         const float* p = p6.velocity();
         const float* v = v3.velocity();
         std::cout << "P6 " << p[0] << ' ' << p[1] << ' ' << p[2] << '\n';

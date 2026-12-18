@@ -49,7 +49,7 @@ int main(int argc, char** argv)
         current_body_velocity[0] = 0.5F;
         for (auto& row : reference) row[0] = 1.0F;
         rss::VelocityPlanner<K, N> planner(config);
-        planner.calculate(current_pose_world, reference, current_body_velocity);
+        planner.calculate(reference, current_body_velocity);
         return printResult(task, planner.velocity());
     }
 

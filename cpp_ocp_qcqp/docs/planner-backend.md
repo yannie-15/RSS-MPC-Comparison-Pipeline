@@ -25,7 +25,7 @@ include/
 └─ 填写转向角速度上限 max_wheel_steering_rate_rad_per_s
 │
 ▼
-构造 PositionPlanner<K, N>(config) 或 VelocityPlanner<K, N>(config)
+构造 PositionPlanner<K, N>(config) 或 VelocityPlanner<K, N>(config, source)
 │
 ├─ 构造 backend_(config)
 │  ├─ P6 使用 PositionBackend<K, N>
@@ -35,6 +35,7 @@ include/
 │  └─ 写入固定的动力学、代价和车轮约束矩阵
 │
 ├─ u_[K][3] 零初始化
+├─ V3 保存可选的测速函数 velocity_source_
 └─ next_velocity_[3] 零初始化
 ```
 
@@ -44,12 +45,10 @@ P6 · [`PositionPlanner::calculate()`](../include/rss/position_planner.hpp#L31)
 
 ```cpp
 void calculate(const float (&pose)[3], const float (&reference)[K + 1][3],
-               const float (&velocity)[3], int outer_iterations = 2)
+               const float (&velocity)[3])
 {
     backend_.prepareMpcStep(pose, reference);
-    for (auto& increment : u_) std::fill_n(increment, 3, 0.F);
-    for (int round = 0; round < outer_iterations; ++round)
-        backend_.solveConvexSubproblem(velocity, u_);
+    backend_.solveRss(velocity, u_);
     for (int j = 0; j < 3; ++j)
         next_velocity_[j] = velocity[j] + u_[0][j];
 }
@@ -57,16 +56,25 @@ void calculate(const float (&pose)[3], const float (&reference)[K + 1][3],
 const float* velocity() const noexcept { return next_velocity_; }
 ```
 
-V3 · [`VelocityPlanner::calculate()`](../include/rss/velocity_planner.hpp#L31)
+V3 · [绑定测速函数](../include/rss/velocity_planner.hpp#L38)后，每个周期读取一次实测体速度。
 
 ```cpp
-void calculate(const float (&/*pose*/)[3], const float (&reference)[K + 1][3],
-               const float (&velocity)[3], int outer_iterations = 2)
+void calculate(const float (&reference)[K + 1][3])
+{
+    float measured[3];
+    std::fill_n(measured, 3, std::numeric_limits<float>::quiet_NaN());
+    velocity_source_(measured);
+    calculate(reference, measured);
+}
+```
+
+V3 · [直接传入实测体速度](../include/rss/velocity_planner.hpp#L47)
+
+```cpp
+void calculate(const float (&reference)[K + 1][3], const float (&velocity)[3])
 {
     backend_.prepareMpcStep(reference);
-    for (auto& increment : u_) std::fill_n(increment, 3, 0.F);
-    for (int round = 0; round < outer_iterations; ++round)
-        backend_.solveConvexSubproblem(velocity, u_);
+    backend_.solveRss(velocity, u_);
     for (int j = 0; j < 3; ++j)
         next_velocity_[j] = velocity[j] + u_[0][j];
 }
@@ -76,7 +84,7 @@ const float* velocity() const noexcept { return next_velocity_; }
 
 ## 4. `RobotConfig<N>`　用户配置和轮位
 
-定义在 [position_planner.hpp](../include/rss/position_planner.hpp#L11) 和 [velocity_planner.hpp](../include/rss/velocity_planner.hpp#L11)。
+定义在 [position_planner.hpp](../include/rss/position_planner.hpp#L11) 和 [velocity_planner.hpp](../include/rss/velocity_planner.hpp#L15)。
 
 ```cpp
 template<int N>
@@ -118,13 +126,16 @@ float u_[K][3]{};
 float next_velocity_[3]{};
 ```
 
-[`VelocityPlanner<K, N>`](../include/rss/velocity_planner.hpp#L25)
+[`VelocityPlanner<K, N>`](../include/rss/velocity_planner.hpp#L29)
 
 ```cpp
-explicit VelocityPlanner(const RobotConfig<N>& config) : backend_(config) {}
+explicit VelocityPlanner(const RobotConfig<N>& config,
+                         std::function<void(float (&)[3])> source = {})
+    : backend_(config), velocity_source_(std::move(source)) {}
 
 detail::VelocityBackend<K, N> backend_;
 float u_[K][3]{};
+std::function<void(float (&)[3])> velocity_source_;
 float next_velocity_[3]{};
 ```
 
@@ -132,6 +143,7 @@ float next_velocity_[3]{};
 | --- | --- |
 | `backend_` | 构造本轮凸子问题并调用 HPIPM |
 | `u_[k]` | 第 k 步的体速度增量。每个周期开始时清零，每轮求解后原地更新 |
+| `velocity_source_` | V3 的测速函数。单参数调用需要绑定该函数，双参数调用直接使用传入的实测值 |
 | `next_velocity_` | 实测体速度加上末轮的 `u_[0]`。`velocity()` 返回指向该数组的只读指针 |
 
 ## 6. Backend 的成员分类
@@ -231,11 +243,24 @@ void prepareMpcStep(const float (&reference)[K + 1][3])
 }
 ```
 
+### `solveRss()`
+
+[P6](../include/rss/detail/position_backend.hpp#L107) 和 [V3](../include/rss/detail/velocity_backend.hpp#L91) 在后端固定执行两轮 RSS。
+
+```cpp
+void solveRss(const float (&velocity)[3], float (&u)[K][3])
+{
+    for (auto& increment : u) std::fill_n(increment, 3, 0.F);
+    for (int round = 0; round < 2; ++round)
+        solveConvexSubproblem(velocity, u);
+}
+```
+
 ### `solveConvexSubproblem()`
 
 每轮 RSS 调用一次。`u` 引用 Planner 的 `u_`，传入本轮锚点增量，求解后加上修正量 `du`。
 
-P6 · [`PositionBackend::solveConvexSubproblem()`](../include/rss/detail/position_backend.hpp#L108) 更新控制代价的线性项 `r` 和位姿误差方程的常数项 `b`。
+P6 · [`PositionBackend::solveConvexSubproblem()`](../include/rss/detail/position_backend.hpp#L115) 更新控制代价的线性项 `r` 和位姿误差方程的常数项 `b`。
 
 ```cpp
 void solveConvexSubproblem(const float (&current_body_velocity)[3], float (&u)[K][3])
@@ -269,7 +294,7 @@ void solveConvexSubproblem(const float (&current_body_velocity)[3], float (&u)[K
 }
 ```
 
-V3 · [`VelocityBackend::solveConvexSubproblem()`](../include/rss/detail/velocity_backend.hpp#L92) 更新控制代价的线性项 `r` 和速度跟踪代价的线性项 `q`。
+V3 · [`VelocityBackend::solveConvexSubproblem()`](../include/rss/detail/velocity_backend.hpp#L99) 更新控制代价的线性项 `r` 和速度跟踪代价的线性项 `q`。
 
 ```cpp
 void solveConvexSubproblem(const float (&current_body_velocity)[3], float (&u)[K][3])
@@ -301,7 +326,7 @@ void solveConvexSubproblem(const float (&current_body_velocity)[3], float (&u)[K
 }
 ```
 
-[`updateWheelConstraints()`](../include/rss/detail/position_backend.hpp#L213) 根据 `anchor_` 更新轮速和转向约束的线性项及上界。[`solve()`](../include/rss/detail/position_backend.hpp#L284) 在已分配的内存上初始化解和工作区，调用 HPIPM。
+[`updateWheelConstraints()`](../include/rss/detail/position_backend.hpp#L220) 根据 `anchor_` 更新轮速和转向约束的线性项及上界。[`solve()`](../include/rss/detail/position_backend.hpp#L291) 在已分配的内存上初始化解和工作区，调用 HPIPM。
 
 ```cpp
 void solve()

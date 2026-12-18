@@ -503,14 +503,14 @@ void runPlannerReuse()
     const float pose[3]{};
     const float moving[3]{0.5F, 0.0F, 0.0F};
     float reference[K + 1][3]{};
-    auto check = [&](auto& planner, auto& fresh, int rounds) {
-        planner.calculate(pose, reference, moving, rounds);
-        fresh.calculate(pose, reference, moving, rounds);
+    auto check = [&](auto& planner, auto& fresh, const auto&... inputs) {
+        planner.calculate(inputs...);
+        fresh.calculate(inputs...);
         auto& backend = planner.backend_;
         const int status = backend.workspace_.status;
         const int nx = backend.qp_.dim->nx[1];
-        std::cout << (nx == 6 ? "P6" : "V3") << " rounds " << rounds << " status " << status << '\n';
-        if (K == 20 && rounds == 2 && status != SUCCESS) recordFailure(nx == 6 ? 829 : 830);
+        std::cout << (nx == 6 ? "P6" : "V3") << " rounds 2 status " << status << '\n';
+        if (K == 20 && status != SUCCESS) recordFailure(nx == 6 ? 829 : 830);
         if (status != fresh.backend_.workspace_.status) recordFailure(nx == 6 ? 821 : 825);
         const auto& anchor = backend.anchor_;
         for (int j = 0; j < 3; ++j) {
@@ -533,15 +533,15 @@ void runPlannerReuse()
     TestPositionPlanner position(config);
     for (int k = 0; k <= K; ++k)
         reference[k][0] = 0.75F * config.control_period_s * k;
-    for (int rounds : {3, 1, 2}) {
+    for (int cycle = 0; cycle < 3; ++cycle) {
         TestPositionPlanner fresh(config);
-        check(position, fresh, rounds);
+        check(position, fresh, pose, reference, moving);
     }
     TestVelocityPlanner velocity(config);
     for (auto& row : reference) row[0] = 0.75F;
-    for (int rounds : {3, 1, 2}) {
+    for (int cycle = 0; cycle < 3; ++cycle) {
         TestVelocityPlanner fresh(config);
-        check(velocity, fresh, rounds);
+        check(velocity, fresh, reference, moving);
     }
 }
 

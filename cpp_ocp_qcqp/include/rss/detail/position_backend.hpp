@@ -104,6 +104,13 @@ public:
         for (int k = 1; k < K; ++k) s_ocp_qcqp_set_A(k, A, &qp_);
     }
 
+    void solveRss(const float (&velocity)[3], float (&u)[K][3])
+    {
+        for (auto& increment : u) std::fill_n(increment, 3, 0.F);
+        for (int round = 0; round < 2; ++round)
+            solveConvexSubproblem(velocity, u);
+    }
+
     // HPIPM solves for differences from the RSS anchor.
     void solveConvexSubproblem(const float (&current_body_velocity)[3], float (&u)[K][3])
     {

@@ -40,16 +40,18 @@ void checkAnalyticVelocity(rss::RobotConfig<N> config) {
             config.R[i][j] = i == j ? r : 0.0F;
         }
     }
-    TestVelocityPlanner planner(config);
-    const float pose[3]{}, velocity[3]{0.7F, 0.0F, 0.0F};
+    rss::detail::VelocityBackend<K, N> backend(config);
+    const float velocity[3]{0.7F, 0.0F, 0.0F};
     float reference[K + 1][3]{};
     for (int k = 1; k <= K; ++k) reference[k][0] = velocity[0] + d;
     reference[1][0] += (r + config.proximal_weight) * d;
-    planner.calculate(pose, reference, velocity, 1);
+    float increments[K][3]{};
+    backend.prepareMpcStep(reference);
+    backend.solveConvexSubproblem(velocity, increments);
     float max_error = 0.0F;
     for (int k = 0; k < K; ++k) {
         for (int j = 0; j < 3; ++j) {
-            const float u = planner.u_[k][j];
+            const float u = increments[k][j];
             require(std::isfinite(u), "nonfinite analytic V3 control");
             const float expected = k == 0 && j == 0 ? d : 0.0F;
             max_error = std::max(max_error, std::abs(u - expected));
@@ -83,7 +85,7 @@ int main() {
         config.proximal_weight = rho;
         rss::detail::VelocityBackend<K, N> backend(config);
         TestVelocityPlanner planner(config);
-        float pose[3]{100.F,-200.F,.4F}, velocity[3]{.7F,.03F,.1F};
+        float velocity[3]{.7F,.03F,.1F};
         float reference[K+1][3]{}, raw_u[K][3]{};
         // Row zero deliberately differs: it must never enter the objective.
         reference[0][0]=99.F; reference[0][1]=-80.F; reference[0][2]=30.F;
@@ -95,7 +97,8 @@ int main() {
         backend.prepareMpcStep(reference);
         backend.solveConvexSubproblem(velocity,raw_u);
         reference[0][0] = 0.F;
-        planner.calculate(pose,reference,velocity,1);
+        planner.backend_.prepareMpcStep(reference);
+        planner.backend_.solveConvexSubproblem(velocity,planner.u_);
         require(planner.backend_.workspace_.status == backend.workspace_.status, "first round status");
         float objective = 0.F, hold_objective = 0.F;
         float predicted[3]{velocity[0],velocity[1],velocity[2]};
@@ -112,9 +115,9 @@ int main() {
         }
         require(objective < hold_objective,"V3 tracking objective for the moving reference");
 
-        // The default two-round solve starts at zero and then uses the full first control sequence.
+        // The two-round solve starts at zero and then uses the full first control sequence.
         backend.solveConvexSubproblem(velocity,raw_u);
-        planner.calculate(pose,reference,velocity);
+        planner.calculate(reference,velocity);
         require(planner.backend_.workspace_.status == backend.workspace_.status, "last round status");
         const auto& anchor = planner.backend_.anchor_;
         for (int j = 0; j < 3; ++j)

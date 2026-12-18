@@ -29,12 +29,10 @@ public:
 
     // World pose reference [x, y, yaw]. Rows 0..K correspond to t0..t0+K*dt.
     void calculate(const float (&pose)[3], const float (&reference)[K + 1][3],
-                   const float (&velocity)[3], int outer_iterations = 2)
+                   const float (&velocity)[3])
     {
         backend_.prepareMpcStep(pose, reference);
-        for (auto& increment : u_) std::fill_n(increment, 3, 0.F);
-        for (int round = 0; round < outer_iterations; ++round)
-            backend_.solveConvexSubproblem(velocity, u_);
+        backend_.solveRss(velocity, u_);
         for (int j = 0; j < 3; ++j)
             next_velocity_[j] = velocity[j] + u_[0][j];
     }

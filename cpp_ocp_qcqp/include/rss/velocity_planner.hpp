@@ -3,6 +3,10 @@
 
 #include "rss/detail/velocity_backend.hpp"
 
+#include <functional>
+#include <limits>
+#include <utility>
+
 namespace rss {
 
 #ifndef RSS_ROBOT_CONFIG_DEFINED
@@ -24,17 +28,26 @@ struct RobotConfig {
 template<int K, int N>
 class VelocityPlanner {
 public:
-    explicit VelocityPlanner(const RobotConfig<N>& config) : backend_(config) {}
-    VelocityPlanner(RobotConfig<N>&&) = delete;
+    // Single-argument calculate() requires a source that writes [vx, vy, omega].
+    explicit VelocityPlanner(const RobotConfig<N>& config,
+                             std::function<void(float (&)[3])> source = {})
+        : backend_(config), velocity_source_(std::move(source)) {}
+    VelocityPlanner(RobotConfig<N>&&, std::function<void(float (&)[3])> = {}) = delete;
 
-    // Body velocity reference [vx, vy, omega]. Pose is unused. Rows 0..K correspond to t0..t0+K*dt.
-    void calculate(const float (&/*pose*/)[3], const float (&reference)[K + 1][3],
-                   const float (&velocity)[3], int outer_iterations = 2)
+    // Rows 0..K correspond to t0..t0+K*dt. Both RSS rounds use the same measurement.
+    void calculate(const float (&reference)[K + 1][3])
+    {
+        float measured[3];
+        std::fill_n(measured, 3, std::numeric_limits<float>::quiet_NaN());
+        velocity_source_(measured);
+        calculate(reference, measured);
+    }
+
+    // Explicit measurements from the simulation bridge bypass the bound source.
+    void calculate(const float (&reference)[K + 1][3], const float (&velocity)[3])
     {
         backend_.prepareMpcStep(reference);
-        for (auto& increment : u_) std::fill_n(increment, 3, 0.F);
-        for (int round = 0; round < outer_iterations; ++round)
-            backend_.solveConvexSubproblem(velocity, u_);
+        backend_.solveRss(velocity, u_);
         for (int j = 0; j < 3; ++j)
             next_velocity_[j] = velocity[j] + u_[0][j];
     }
@@ -46,6 +59,7 @@ protected:
     float u_[K][3]{};
 
 private:
+    std::function<void(float (&)[3])> velocity_source_;
     float next_velocity_[3]{};
 };
 

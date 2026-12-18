@@ -17,12 +17,14 @@ int main()
         config.Q[i][i] = 1.F;
         config.R[i][i] = 0.3F;
     }
+    const float velocity[3]{}, reference[K + 1][3]{};
 #ifdef RSS_CHECK_position
     rss::PositionPlanner<K, N> planner(config);
+    const float pose[3]{};
+    planner.calculate(pose, reference, velocity);
 #else
     rss::VelocityPlanner<K, N> planner(config);
+    planner.calculate(reference, velocity);
 #endif
-    const float pose[3]{}, velocity[3]{}, reference[K + 1][3]{};
-    planner.calculate(pose, reference, velocity);
     return std::isfinite(planner.velocity()[0]) ? 0 : 1;
 }
